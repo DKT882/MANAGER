@@ -45,6 +45,22 @@ except (ImportError, AttributeError):
     except (ImportError, AttributeError):
         LOOP_ENGINE = "asyncio-proactor"
 
+# ==============================================================================
+# RUNTIME COMPATIBILITY PATCH: Python 3.11/3.12 typing.Annotated & Pydantic FailFast
+# ==============================================================================
+# In Python 3.11+, typing.Union deduplication calculates hash(metadata) for Annotated.
+# Pydantic's FailFast dataclass in pydantic/annotated-types does not define __hash__
+# (__hash__ = None), causing "TypeError: unhashable type: 'FailFast'" when aiogram's
+# rich_text_union evaluates Annotated[..., FailFast(), Tag(...)].
+for _mod_name in ("pydantic.types", "pydantic", "pydantic.fields", "annotated_types"):
+    try:
+        _mod = __import__(_mod_name, fromlist=["FailFast"])
+        _ff = getattr(_mod, "FailFast", None)
+        if _ff is not None and getattr(_ff, "__hash__", None) is None:
+            _ff.__hash__ = lambda self: hash((type(self), getattr(self, "fail_fast", True)))
+    except Exception:
+        pass
+
 import gc
 import uuid
 from aiohttp import web

@@ -510,6 +510,23 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
         self.assertIn("2/3", sent_texts[0])
         self.assertEqual(bot.WARN_CACHE[chat_id][user_id], 2)
 
+    def test_pydantic_failfast_hash_compatibility(self):
+        """Verify Pydantic FailFast has __hash__ defined and works in typing.Annotated / Union."""
+        from typing import Annotated
+        from pydantic import Tag, FailFast
+
+        ff = FailFast()
+        # Verify FailFast is hashable
+        self.assertIsNotNone(getattr(FailFast, "__hash__", None))
+        h = hash(ff)
+        self.assertIsInstance(h, int)
+
+        # Verify Union deduplication does not raise TypeError: unhashable type: 'FailFast'
+        t1 = Annotated[str, Tag("str")]
+        t2 = Annotated[list, FailFast(), Tag("list")]
+        union_type = t1 | t2
+        self.assertIsNotNone(union_type)
+
 
 if __name__ == "__main__":
     unittest.main()
