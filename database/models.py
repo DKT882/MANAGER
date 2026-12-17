@@ -13,6 +13,28 @@ from pydantic import BaseModel, ConfigDict, Field
 # Increment this whenever breaking structural changes are introduced.
 CURRENT_SCHEMA_VERSION = 1
 
+DEFAULT_PROMOTE_PERMS: Dict[str, bool] = {
+    "can_delete_messages": True,
+    "can_restrict_members": True,
+    "can_pin_messages": True,
+    "can_invite_users": True,
+    "can_manage_video_chats": False,
+    "can_change_info": False,
+    "can_manage_topics": False,
+    "can_promote_members": False,
+    "is_anonymous": False,
+}
+
+
+def normalize_promote_perms_dict(raw: Optional[Dict[str, Any]]) -> Dict[str, bool]:
+    """Normalizes a permission dict onto the canonical set of boolean admin rights."""
+    base = dict(DEFAULT_PROMOTE_PERMS)
+    if isinstance(raw, dict):
+        for k in base:
+            if k in raw:
+                base[k] = bool(raw[k])
+    return base
+
 
 class ViolationAction(str, Enum):
     DELETE = "delete"
@@ -145,6 +167,14 @@ class ChatSettingsModel(BaseModel):
     antispam_enabled: bool = Field(default=True, description="Master toggle for all anti-spam restrictions")
     max_message_length: int = Field(default=0, description="Max allowed characters per message (0 = disabled)")
     msg_length_action: str = Field(default="delete", description="Enforcement action on message length violation: delete or warn")
+    default_promote_perms: Dict[str, bool] = Field(
+        default_factory=lambda: dict(DEFAULT_PROMOTE_PERMS),
+        description="Default administrator permissions applied when promoting via /promote"
+    )
+    admin_custom_perms: Dict[str, Dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-admin custom permission profiles keyed by stringified user_id"
+    )
 
     # Future-Proofing Extensibility Bags
     feature_flags: Dict[str, bool] = Field(
@@ -203,6 +233,17 @@ class ChatSettingsModel(BaseModel):
             "antispam_enabled": getattr(self, "antispam_enabled", True),
             "max_message_length": getattr(self, "max_message_length", 0),
             "msg_length_action": getattr(self, "msg_length_action", "delete"),
+            "default_promote_perms": normalize_promote_perms_dict(getattr(self, "default_promote_perms", None)),
+            "admin_custom_perms": {
+                str(k): {
+                    "name": str(v.get("name", f"User {k}")) if isinstance(v, dict) else f"User {k}",
+                    "username": (v.get("username") if isinstance(v, dict) else None),
+                    "perms": normalize_promote_perms_dict(v.get("perms") if isinstance(v, dict) else None),
+                    "updated_at": v.get("updated_at", 0) if isinstance(v, dict) else 0,
+                }
+                for k, v in (getattr(self, "admin_custom_perms", None) or {}).items()
+                if str(k).lstrip("-").isdigit()
+            },
         })
         return data
 
@@ -265,6 +306,18 @@ class ChatSettingsModel(BaseModel):
             excepted_admin_ids=list(mem_dict.get("excepted_admins", [])),
         )
 
+        raw_admin_custom = mem_dict.get("admin_custom_perms", {})
+        clean_admin_custom: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_admin_custom, dict):
+            for k, v in raw_admin_custom.items():
+                if str(k).lstrip("-").isdigit() and isinstance(v, dict):
+                    clean_admin_custom[str(k)] = {
+                        "name": str(v.get("name", f"User {k}")),
+                        "username": v.get("username"),
+                        "perms": normalize_promote_perms_dict(v.get("perms")),
+                        "updated_at": v.get("updated_at", 0),
+                    }
+
         custom_attrs = {k: v for k, v in mem_dict.items()}
         return cls(
             chat_id=chat_id,
@@ -283,6 +336,8 @@ class ChatSettingsModel(BaseModel):
             antispam_enabled=mem_dict.get("antispam_enabled", True),
             max_message_length=mem_dict.get("max_message_length", 0),
             msg_length_action=mem_dict.get("msg_length_action", "delete"),
+            default_promote_perms=normalize_promote_perms_dict(mem_dict.get("default_promote_perms")),
+            admin_custom_perms=clean_admin_custom,
             custom_attributes=custom_attrs,
         )
 

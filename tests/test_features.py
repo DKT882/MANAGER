@@ -527,6 +527,268 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
         union_type = t1 | t2
         self.assertIsNotNone(union_type)
 
+    def test_promote_powers_model_roundtrip(self):
+        """Verify default_promote_perms and admin_custom_perms serialize & deserialize cleanly."""
+        custom_defaults = {
+            "can_delete_messages": True,
+            "can_restrict_members": False,
+            "can_pin_messages": True,
+            "can_invite_users": False,
+            "can_manage_video_chats": True,
+            "can_change_info": False,
+            "can_manage_topics": False,
+            "can_promote_members": False,
+            "is_anonymous": False,
+        }
+        custom_admins = {
+            "900123": {
+                "name": "Alice Mod",
+                "username": "alice_mod",
+                "perms": {
+                    "can_delete_messages": True,
+                    "can_restrict_members": True,
+                    "can_pin_messages": False,
+                    "can_invite_users": False,
+                    "can_manage_video_chats": False,
+                    "can_change_info": False,
+                    "can_manage_topics": False,
+                    "can_promote_members": True,
+                    "is_anonymous": False,
+                },
+                "updated_at": 1700000000,
+            }
+        }
+        model = ChatSettingsModel(
+            chat_id=-100999888,
+            default_promote_perms=custom_defaults,
+            admin_custom_perms=custom_admins,
+        )
+        mem = model.to_in_memory_dict()
+        self.assertTrue(mem["default_promote_perms"]["can_manage_video_chats"])
+        self.assertFalse(mem["default_promote_perms"]["can_restrict_members"])
+        self.assertIn("900123", mem["admin_custom_perms"])
+        self.assertTrue(mem["admin_custom_perms"]["900123"]["perms"]["can_promote_members"])
+
+        restored = ChatSettingsModel.from_in_memory_dict(-100999888, "Powers Chat", mem)
+        self.assertTrue(restored.default_promote_perms["can_manage_video_chats"])
+        self.assertFalse(restored.default_promote_perms["can_restrict_members"])
+        self.assertEqual(restored.admin_custom_perms["900123"]["name"], "Alice Mod")
+        self.assertTrue(restored.admin_custom_perms["900123"]["perms"]["can_promote_members"])
+
+    def test_promote_command_uses_default_and_per_admin_powers(self):
+        """Verify /promote applies default powers and respects per-admin custom overrides."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        chat_id = -100777666555
+        bot.CHAT_SETTINGS.pop(chat_id, None)
+        s = bot.CHAT_SETTINGS[chat_id]
+        s["default_promote_perms"] = {
+            "can_delete_messages": True,
+            "can_restrict_members": True,
+            "can_pin_messages": False,
+            "can_invite_users": True,
+            "can_manage_video_chats": False,
+            "can_change_info": False,
+            "can_manage_topics": False,
+            "can_promote_members": False,
+            "is_anonymous": False,
+        }
+        s["admin_custom_perms"] = {
+            "555002": {
+                "name": "Special Admin",
+                "username": "special_adm",
+                "perms": {
+                    "can_delete_messages": False,
+                    "can_restrict_members": False,
+                    "can_pin_messages": True,
+                    "can_invite_users": False,
+                    "can_manage_video_chats": True,
+                    "can_change_info": True,
+                    "can_manage_topics": False,
+                    "can_promote_members": True,
+                    "is_anonymous": False,
+                },
+                "updated_at": 1700000000,
+            }
+        }
+
+        mock_bot = MagicMock()
+        mock_bot.promote_chat_member = AsyncMock(return_value=True)
+
+        def make_msg(target_uid, target_name):
+            msg = MagicMock()
+            msg.chat.id = chat_id
+            msg.from_user = MagicMock(id=111000)
+            msg.sender_chat = None
+            msg.answer = AsyncMock()
+            msg.delete = AsyncMock()
+            msg.reply_to_message = MagicMock()
+            msg.reply_to_message.from_user = MagicMock(id=target_uid, full_name=target_name, username=None)
+            msg.reply_to_message.sender_chat = None
+            return msg
+
+        cmd = MagicMock(args=None)
+
+        with patch.object(bot, "check_admin_rights", new=AsyncMock(return_value=True)), \
+             patch.object(bot, "wipe_trigger", new=AsyncMock()), \
+             patch.object(bot.DatabaseService, "log_moderation_background"):
+            # 1. Default promote powers for user 555001
+            msg1 = make_msg(555001, "Regular New Admin")
+            asyncio.run(bot.handle_promote(msg1, cmd, mock_bot))
+            call1 = mock_bot.promote_chat_member.await_args_list[0].kwargs
+            self.assertEqual(call1["user_id"], 555001)
+            self.assertTrue(call1["can_delete_messages"])
+            self.assertTrue(call1["can_restrict_members"])
+            self.assertFalse(call1["can_pin_messages"])
+            self.assertTrue(call1["can_invite_users"])
+            self.assertFalse(call1["can_promote_members"])
+            self.assertIn("Default Promote Powers", msg1.answer.await_args.args[0])
+
+            # 2. Custom per-admin powers for user 555002
+            msg2 = make_msg(555002, "Special Admin")
+            asyncio.run(bot.handle_promote(msg2, cmd, mock_bot))
+            call2 = mock_bot.promote_chat_member.await_args_list[1].kwargs
+            self.assertEqual(call2["user_id"], 555002)
+            self.assertFalse(call2["can_delete_messages"])
+            self.assertFalse(call2["can_restrict_members"])
+            self.assertTrue(call2["can_pin_messages"])
+            self.assertTrue(call2["can_manage_video_chats"])
+            self.assertTrue(call2["can_change_info"])
+            self.assertTrue(call2["can_promote_members"])
+            self.assertIn("Custom Admin Powers", msg2.answer.await_args.args[0])
+
+    def test_promote_powers_access_control_and_callbacks(self):
+        """Verify Promote Powers settings are strictly accessible ONLY to Exempt Admins or Add-Admins."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiogram.enums import ChatType
+
+        chat_id = -100333222111
+        bot.CHAT_SETTINGS.pop(chat_id, None)
+        s = bot.CHAT_SETTINGS[chat_id]
+        s["excepted_admins"] = [7001]  # Exempt Admin
+
+        mock_bot = MagicMock()
+        mock_bot.get_chat_administrators = AsyncMock(return_value=[])
+        mock_bot.get_chat_member = AsyncMock(side_effect=Exception("not needed"))
+        mock_bot.promote_chat_member = AsyncMock(return_value=True)
+
+        def make_query(data, uid):
+            q = MagicMock()
+            q.data = data
+            q.from_user = MagicMock(id=uid)
+            q.message = MagicMock()
+            q.message.chat.type = ChatType.PRIVATE
+            q.message.message_id = 42
+            q.message.sender_chat = None
+            q.message.edit_text = AsyncMock()
+            q.answer = AsyncMock()
+            return q
+
+        with patch.object(bot, "get_cached_chat_title", new=AsyncMock(return_value="Power Test Group")), \
+             patch.object(bot.DatabaseService, "save_settings_background"), \
+             patch.object(bot.DatabaseService, "log_moderation_background"):
+
+            # 1. Ordinary admin (NOT exempt, NOT add-admin) -> DENIED on promotepowers
+            q_denied = make_query(f"dm:menu:promotepowers:{chat_id}", 7003)
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=False)), \
+                 patch.object(bot, "check_can_manage_promote_powers", new=AsyncMock(return_value=False)):
+                asyncio.run(bot.handle_settings_callback(q_denied, mock_bot))
+            q_denied.message.edit_text.assert_not_awaited()
+            self.assertTrue(q_denied.answer.await_args.kwargs.get("show_alert"))
+
+            # 2. Add-Admin (can_promote_members=True, NOT exempt) -> ALLOWED on promotepowers & defperm toggle, DENIED on page:2
+            q_add_admin_ok = make_query(f"dm:dp:vid:{chat_id}", 7002)
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=False)), \
+                 patch.object(bot, "check_can_manage_promote_powers", new=AsyncMock(return_value=True)):
+                asyncio.run(bot.handle_settings_callback(q_add_admin_ok, mock_bot))
+            self.assertTrue(s["default_promote_perms"]["can_manage_video_chats"])
+            q_add_admin_ok.message.edit_text.assert_awaited_once()
+
+            q_add_admin_page2 = make_query(f"dm:page:2:{chat_id}", 7002)
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=False)), \
+                 patch.object(bot, "check_can_manage_promote_powers", new=AsyncMock(return_value=True)):
+                asyncio.run(bot.handle_settings_callback(q_add_admin_page2, mock_bot))
+            q_add_admin_page2.message.edit_text.assert_not_awaited()
+
+            # 3. Exempt Admin -> ALLOWED on per-admin permission toggle + apply + reset
+            q_exempt_ap = make_query(f"dm:ap:ban:{chat_id}:8009", 7001)
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=True)):
+                asyncio.run(bot.handle_settings_callback(q_exempt_ap, mock_bot))
+            self.assertIn("8009", s["admin_custom_perms"])
+            # Ban defaulted True, so toggling flipped it to False
+            self.assertFalse(s["admin_custom_perms"]["8009"]["perms"]["can_restrict_members"])
+
+            q_exempt_apply = make_query(f"dm:admapply:{chat_id}:8009", 7001)
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=True)):
+                asyncio.run(bot.handle_settings_callback(q_exempt_apply, mock_bot))
+            mock_bot.promote_chat_member.assert_awaited_once()
+
+            q_exempt_del = make_query(f"dm:admdel:{chat_id}:8009", 7001)
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=True)):
+                asyncio.run(bot.handle_settings_callback(q_exempt_del, mock_bot))
+            self.assertNotIn("8009", s["admin_custom_perms"])
+
+        # Verify Page 2 exposes Promote Powers button
+        p2_kb = bot.generate_settings_page2_keyboard(chat_id, is_dm=True)
+        p2_cbs = [btn.callback_data for row in p2_kb.inline_keyboard for btn in row]
+        self.assertIn(f"dm:menu:promotepowers:{chat_id}", p2_cbs)
+
+    def test_check_can_manage_promote_powers_real_logic(self):
+        """Verify check_can_manage_promote_powers allows Exempt Admins & Add-Admins only."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from aiogram.types import ChatMemberAdministrator, ChatMemberMember
+
+        chat_id = -100444555666
+        bot.CHAT_SETTINGS.pop(chat_id, None)
+        bot.ADMIN_CACHE.clear()
+        bot.CHAT_SETTINGS[chat_id]["excepted_admins"] = [101]
+
+        add_admin = MagicMock(spec=ChatMemberAdministrator)
+        add_admin.is_anonymous = False
+        add_admin.can_restrict_members = False
+        add_admin.can_delete_messages = True
+        add_admin.can_pin_messages = False
+        add_admin.can_promote_members = True
+        add_admin.can_change_info = False
+        add_admin.can_invite_users = False
+
+        basic_admin = MagicMock(spec=ChatMemberAdministrator)
+        basic_admin.is_anonymous = False
+        basic_admin.can_restrict_members = True
+        basic_admin.can_delete_messages = True
+        basic_admin.can_pin_messages = True
+        basic_admin.can_promote_members = False
+        basic_admin.can_change_info = False
+        basic_admin.can_invite_users = False
+
+        plain_member = MagicMock(spec=ChatMemberMember)
+
+        async def fake_get_chat_member(chat_id, user_id):
+            if user_id == 102:
+                return add_admin
+            if user_id == 103:
+                return basic_admin
+            return plain_member
+
+        mock_bot = MagicMock()
+        mock_bot.get_chat_member = AsyncMock(side_effect=fake_get_chat_member)
+
+        async def run_checks():
+            exempt_ok = await bot.check_can_manage_promote_powers(mock_bot, chat_id, 101)
+            add_adm_ok = await bot.check_can_manage_promote_powers(mock_bot, chat_id, 102)
+            basic_adm_ok = await bot.check_can_manage_promote_powers(mock_bot, chat_id, 103)
+            member_ok = await bot.check_can_manage_promote_powers(mock_bot, chat_id, 104)
+            return exempt_ok, add_adm_ok, basic_adm_ok, member_ok
+
+        exempt_ok, add_adm_ok, basic_adm_ok, member_ok = asyncio.run(run_checks())
+        self.assertTrue(exempt_ok)
+        self.assertTrue(add_adm_ok)
+        self.assertFalse(basic_adm_ok)
+        self.assertFalse(member_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

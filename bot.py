@@ -200,7 +200,38 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "log_channel_id": None,    # audit log channel ID
     # Reporting exception settings
     "excepted_admins": [],     # List of admin user IDs explicitly designated to receive reports
+    # Default Promote Powers & Per-Admin Custom Permissions
+    "default_promote_perms": {
+        "can_delete_messages": True,
+        "can_restrict_members": True,
+        "can_pin_messages": True,
+        "can_invite_users": True,
+        "can_manage_video_chats": False,
+        "can_change_info": False,
+        "can_manage_topics": False,
+        "can_promote_members": False,
+        "is_anonymous": False,
+    },
+    "admin_custom_perms": {},  # str(user_id) -> {"name": str, "username": Optional[str], "perms": {...}, "updated_at": float}
 }
+
+# Canonical order & short callback codes for Telegram administrator promote permissions
+# (key, short_code, display_label, default_enabled)
+PROMOTE_POWER_ITEMS: Tuple[Tuple[str, str, str, bool], ...] = (
+    ("can_delete_messages", "del", "🗑️ Delete Messages", True),
+    ("can_restrict_members", "ban", "🚫 Ban / Restrict Users", True),
+    ("can_pin_messages", "pin", "📌 Pin Messages", True),
+    ("can_invite_users", "inv", "🔗 Invite Users", True),
+    ("can_manage_video_chats", "vid", "🎙️ Video Chats", False),
+    ("can_change_info", "inf", "✏️ Change Info", False),
+    ("can_manage_topics", "top", "📁 Manage Topics", False),
+    ("can_promote_members", "add", "➕ Add Admins", False),
+    ("is_anonymous", "ano", "🎭 Anonymous", False),
+)
+PROMOTE_CODE_TO_KEY: Dict[str, str] = {code: key for key, code, _, _ in PROMOTE_POWER_ITEMS}
+PROMOTE_KEY_TO_CODE: Dict[str, str] = {key: code for key, code, _, _ in PROMOTE_POWER_ITEMS}
+PROMOTE_KEY_TO_LABEL: Dict[str, str] = {key: label for key, _, label, _ in PROMOTE_POWER_ITEMS}
+DEFAULT_PROMOTE_PERMS: Dict[str, bool] = {key: default_val for key, _, _, default_val in PROMOTE_POWER_ITEMS}
 
 # CHAT_SETTINGS: chat_id -> configuration dict (deepcopy avoids sharing mutable lists/dicts across chats)
 CHAT_SETTINGS: Dict[int, Dict[str, Any]] = defaultdict(lambda: copy.deepcopy(DEFAULT_CHAT_CONFIG))
@@ -527,7 +558,7 @@ async def check_admin_rights(
                 perms.add("can_invite_users")
 
             ADMIN_CACHE[cache_key] = (now, perms, False, is_anon)
-            if is_anon or is_owner:
+            if is_anon:
                 return True
             if required_permission is None:
                 return True
@@ -649,6 +680,138 @@ async def check_can_setup_bot(
             return False
     except Exception:
         return False
+
+
+async def check_can_manage_promote_powers(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    sender_chat_id: Optional[int] = None,
+) -> bool:
+    """
+    Validates whether a user is authorized to view/modify Default Promote Permissions
+    and Per-Admin Permissions.
+    Strictly permits ONLY:
+    1. Group Owner / Anonymous Admin
+    2. Exempted Admin (user_id in chat's excepted_admins list)
+    3. Admin with the 'Add Admins' (can_promote_members) Telegram permission
+    """
+    return await check_admin_rights(
+        bot,
+        chat_id,
+        user_id,
+        required_permission="can_promote_members",
+        sender_chat_id=sender_chat_id,
+    )
+
+
+def _normalize_promote_perms(raw_perms: Optional[Dict[str, Any]]) -> Dict[str, bool]:
+    """Returns a complete normalized boolean dict of promote permissions."""
+    res = dict(DEFAULT_PROMOTE_PERMS)
+    if isinstance(raw_perms, dict):
+        for key in res:
+            if key in raw_perms:
+                res[key] = bool(raw_perms[key])
+    return res
+
+
+def _get_default_promote_perms(s: Dict[str, Any]) -> Dict[str, bool]:
+    """Safely fetches and normalizes chat default promote permissions in place."""
+    norm = _normalize_promote_perms(s.get("default_promote_perms"))
+    s["default_promote_perms"] = norm
+    return norm
+
+
+def _get_admin_custom_perms_map(s: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Safely returns the per-admin custom permission map keyed by str(user_id)."""
+    raw = s.get("admin_custom_perms")
+    if not isinstance(raw, dict):
+        raw = {}
+        s["admin_custom_perms"] = raw
+    return raw
+
+
+def resolve_promote_permissions(s: Dict[str, Any], target_user_id: int) -> Tuple[Dict[str, bool], bool]:
+    """
+    Resolves the promote permissions to apply for target_user_id in a chat.
+    Returns (perms_dict, is_custom_per_admin).
+    """
+    custom_map = _get_admin_custom_perms_map(s)
+    uid_key = str(target_user_id)
+    entry = custom_map.get(uid_key)
+    if isinstance(entry, dict) and isinstance(entry.get("perms"), dict):
+        return _normalize_promote_perms(entry["perms"]), True
+    return _get_default_promote_perms(s), False
+
+
+def format_promote_powers_summary(perms: Dict[str, bool]) -> str:
+    """Formats enabled admin powers as a concise human-readable comma-separated string."""
+    enabled = [label for key, _, label, _ in PROMOTE_POWER_ITEMS if perms.get(key)]
+    if not enabled:
+        return "Basic Admin only (no extra powers)"
+    return ", ".join(enabled)
+
+
+def extract_member_promote_perms(member: Any) -> Dict[str, bool]:
+    """Extracts current promote-compatible rights from a Telegram ChatMemberAdministrator."""
+    perms = {key: False for key, _, _, _ in PROMOTE_POWER_ITEMS}
+    for key, _, _, _ in PROMOTE_POWER_ITEMS:
+        perms[key] = bool(getattr(member, key, False))
+    return perms
+
+
+async def apply_admin_permissions(
+    bot: Bot,
+    chat_id: int,
+    target_id: int,
+    perms: Dict[str, bool],
+) -> None:
+    """
+    Promotes/updates target_id in chat_id using the specified admin permissions.
+    Provides clear missing-right diagnostics if the bot itself lacks a requested permission.
+    """
+    normalized = _normalize_promote_perms(perms)
+    kwargs: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "user_id": target_id,
+        "is_anonymous": normalized["is_anonymous"],
+        "can_manage_chat": True,
+        "can_post_messages": False,
+        "can_edit_messages": False,
+        "can_delete_messages": normalized["can_delete_messages"],
+        "can_manage_video_chats": normalized["can_manage_video_chats"],
+        "can_restrict_members": normalized["can_restrict_members"],
+        "can_promote_members": normalized["can_promote_members"],
+        "can_change_info": normalized["can_change_info"],
+        "can_invite_users": normalized["can_invite_users"],
+        "can_pin_messages": normalized["can_pin_messages"],
+    }
+    if normalized["can_manage_topics"]:
+        kwargs["can_manage_topics"] = True
+
+    try:
+        await bot.promote_chat_member(**kwargs)
+    except TelegramBadRequest as e:
+        err_text = str(e)
+        if "RIGHT_FORBIDDEN" in err_text or "not enough rights" in err_text.lower():
+            try:
+                me = await bot.get_me()
+                bot_member = await bot.get_chat_member(chat_id=chat_id, user_id=me.id)
+                if isinstance(bot_member, ChatMemberAdministrator):
+                    missing = [
+                        label for key, _, label, _ in PROMOTE_POWER_ITEMS
+                        if normalized.get(key) and not getattr(bot_member, key, False)
+                    ]
+                    if missing:
+                        raise RuntimeError(
+                            f"Bot lacks Telegram permission(s): {', '.join(missing)}. "
+                            f"Enable them for the bot in Group Admins or turn them OFF in Promote Powers."
+                        ) from e
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+        raise
 
 
 _UNIT_MULTIPLIERS: Dict[str, Tuple[int, str]] = {
@@ -2171,26 +2334,29 @@ async def handle_promote(message: Message, command: CommandObject, bot: Bot) -> 
         await send_ephemeral(message, "⚠️ <b>Usage:</b> Reply to a user's message or specify their User ID with <code>/promote</code>.")
         return
 
+    s = CHAT_SETTINGS[message.chat.id]
+    perms, is_custom = resolve_promote_permissions(s, target_id)
+    source_label = "Custom Admin Powers" if is_custom else "Default Promote Powers"
+
     try:
-        await bot.promote_chat_member(
-            chat_id=message.chat.id,
-            user_id=target_id,
-            is_anonymous=False,
-            can_manage_chat=True,
-            can_post_messages=False,
-            can_edit_messages=False,
-            can_delete_messages=False,
-            can_manage_video_chats=False,
-            can_restrict_members=False,
-            can_promote_members=False,
-            can_change_info=False,
-            can_invite_users=False,
-            can_pin_messages=False,
-        )
+        await apply_admin_permissions(bot, message.chat.id, target_id, perms)
         ADMIN_CACHE.pop((message.chat.id, target_id), None)
         mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name or f'User {target_id}')}</a>"
-        await message.answer(f"⭐ <b>Promoted:</b> {mention} is now an Administrator.", parse_mode=ParseMode.HTML)
-        DatabaseService.log_moderation_background(message.chat.id, user_id, target_id, "promote")
+        powers_summary = format_promote_powers_summary(perms)
+        await message.answer(
+            f"⭐ <b>Promoted:</b> {mention} is now an Administrator.\n"
+            f"🔑 <b>Profile:</b> <code>{source_label}</code>\n"
+            f"🛡️ <b>Powers:</b> {powers_summary}",
+            parse_mode=ParseMode.HTML
+        )
+        DatabaseService.log_moderation_background(
+            message.chat.id,
+            user_id,
+            target_id,
+            "promote",
+            reason=source_label,
+            metadata={"source": source_label, "perms": perms}
+        )
     except Exception as e:
         await send_ephemeral(message, f"❌ Failed to promote: <code>{html.escape(str(e))}</code>. Please ensure the bot is an Admin with 'Add New Admins' right.")
 
@@ -2610,11 +2776,13 @@ def generate_settings_page2_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
         # Row 10
         [InlineKeyboardButton(text="📢 Channels management 🆕", callback_data=f"{prefix}menu:channels:{chat_id}")],
         # Row 11
+        [InlineKeyboardButton(text="👑 Promote Powers", callback_data=f"{prefix}menu:promotepowers:{chat_id}")],
+        # Row 12
         [
             InlineKeyboardButton(text="🖋 Permissions", callback_data=f"{prefix}menu:permissions:{chat_id}"),
             InlineKeyboardButton(text="🔍 Log Channel", callback_data=f"{prefix}menu:logchannel:{chat_id}"),
         ],
-        # Row 12 (Language button replaced with Switch Group)
+        # Row 13 (Language button replaced with Switch Group)
         [
             InlineKeyboardButton(text="◀️ Back", callback_data=f"{prefix}page:1:{chat_id}"),
             InlineKeyboardButton(text="✅ Close", callback_data=f"{prefix}close:{chat_id}"),
@@ -3302,19 +3470,332 @@ def generate_channels_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeybo
 
 
 def format_permissions_text(chat_title: str, s: Dict[str, Any]) -> str:
+    def_perms = _get_default_promote_perms(s)
+    custom_cnt = len(_get_admin_custom_perms_map(s))
     return (
         "<b>Manager</b>\n"
-        "🖋 <b>Default Permissions</b>\n"
-        "Default member send permissions overview.\n\n"
-        "<i>To restrict media or links, visit the Media and Links sections in Page 1.</i>"
+        "🖋 <b>Permissions &amp; Admin Powers</b>\n"
+        f"Group: <code>{html.escape(chat_title)}</code>\n\n"
+        f"• <b>Default Promote Powers:</b> {format_promote_powers_summary(def_perms)}\n"
+        f"• <b>Per-Admin Overrides:</b> <code>{custom_cnt}</code> admin(s)\n\n"
+        "<i>To restrict member media or links, visit Media and Links on Page 1. To configure /promote powers, tap below:</i>"
     )
 
 
 def generate_permissions_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
     prefix = "dm:" if is_dm else "set:"
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👑 Configure Promote Powers", callback_data=f"{prefix}menu:promotepowers:{chat_id}")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:2:{chat_id}")],
     ])
+
+
+def format_promotepowers_text(chat_title: str, s: Dict[str, Any]) -> str:
+    def_perms = _get_default_promote_perms(s)
+    custom_map = _get_admin_custom_perms_map(s)
+    enabled_cnt = sum(1 for k, _, _, _ in PROMOTE_POWER_ITEMS if def_perms.get(k))
+    lines = []
+    for key, _, label, _ in PROMOTE_POWER_ITEMS:
+        icon = "🟢" if def_perms.get(key) else "⚪"
+        lines.append(f"• {icon} {label}")
+    lines_str = "\n".join(lines)
+    return (
+        "<b>Manager</b>\n"
+        "👑 <b>Promote &amp; Admin Powers</b>\n"
+        f"Group: <code>{html.escape(chat_title)}</code>\n\n"
+        f"Configure default rights applied when promoting via <code>/promote</code>, or set custom powers per admin.\n\n"
+        f"⚙️ <b>Default Promote Powers ({enabled_cnt}/{len(PROMOTE_POWER_ITEMS)}):</b>\n"
+        f"{lines_str}\n\n"
+        f"👤 <b>Per-Admin Custom Profiles:</b> <code>{len(custom_map)}</code> configured\n"
+        f"🔒 <i>Restricted to Exempt Admins &amp; Add-Admins only.</i>"
+    )
+
+
+def generate_promotepowers_keyboard(
+    chat_id: int,
+    is_dm: bool = False,
+    can_full_setup: bool = True,
+) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    custom_cnt = len(_get_admin_custom_perms_map(CHAT_SETTINGS[chat_id]))
+    buttons = [
+        [InlineKeyboardButton(text="⚙️ Default Promote Powers", callback_data=f"{prefix}menu:defperm:{chat_id}")],
+        [InlineKeyboardButton(text=f"👤 Per-Admin Permissions ({custom_cnt})", callback_data=f"{prefix}menu:admperm:{chat_id}")],
+    ]
+    if can_full_setup:
+        buttons.append([
+            InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:2:{chat_id}"),
+            InlineKeyboardButton(text="✅ Close", callback_data=f"{prefix}close:{chat_id}"),
+        ])
+    else:
+        nav_row = []
+        if is_dm:
+            nav_row.append(InlineKeyboardButton(text="🔄 Switch Group", callback_data="dm:switch_group"))
+        nav_row.append(InlineKeyboardButton(text="✅ Close", callback_data=f"{prefix}close:{chat_id}"))
+        buttons.append(nav_row)
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def format_defperm_text(chat_title: str, s: Dict[str, Any]) -> str:
+    def_perms = _get_default_promote_perms(s)
+    lines = []
+    for key, _, label, _ in PROMOTE_POWER_ITEMS:
+        st = "🟢 ON" if def_perms.get(key) else "⚪ OFF"
+        lines.append(f"• {label}: <b>{st}</b>")
+    return (
+        "<b>Manager</b>\n"
+        "⚙️ <b>Default Promote Powers</b>\n"
+        f"Group: <code>{html.escape(chat_title)}</code>\n\n"
+        "These permissions are automatically granted whenever an admin promotes a member using <code>/promote</code> "
+        "(unless that user has a custom per-admin profile).\n\n"
+        + "\n".join(lines) + "\n\n"
+        "<i>Tap any permission below to toggle it ON or OFF:</i>"
+    )
+
+
+def generate_defperm_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    def_perms = _get_default_promote_perms(s)
+
+    rows = []
+    pair: List[InlineKeyboardButton] = []
+    for key, code, label, _ in PROMOTE_POWER_ITEMS:
+        badge = "🟢" if def_perms.get(key) else "⚪"
+        pair.append(InlineKeyboardButton(
+            text=f"{badge} {label}",
+            callback_data=f"{prefix}dp:{code}:{chat_id}"
+        ))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    rows.append([
+        InlineKeyboardButton(text="🛡️ Standard Mod", callback_data=f"{prefix}dp_preset:mod:{chat_id}"),
+        InlineKeyboardButton(text="⚡ Full Admin", callback_data=f"{prefix}dp_preset:full:{chat_id}"),
+        InlineKeyboardButton(text="🧹 Clear All", callback_data=f"{prefix}dp_preset:none:{chat_id}"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Back to Promote Powers", callback_data=f"{prefix}menu:promotepowers:{chat_id}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _collect_admperm_entries(
+    s: Dict[str, Any],
+    live_admins: Optional[List[Any]] = None,
+    bot_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Combines live Telegram group admins (excluding Owner and the Bot itself)
+    with any saved custom per-admin profiles in settings.
+    """
+    custom_map = _get_admin_custom_perms_map(s)
+    entries_by_uid: Dict[int, Dict[str, Any]] = {}
+
+    if live_admins:
+        for m in live_admins:
+            u = getattr(m, "user", None)
+            if not u:
+                continue
+            if bot_id and u.id == bot_id:
+                continue
+            if isinstance(m, ChatMemberOwner):
+                continue
+            uid = int(u.id)
+            has_custom = str(uid) in custom_map
+            display_name = u.full_name or u.first_name or f"Admin {uid}"
+            entries_by_uid[uid] = {
+                "user_id": uid,
+                "name": display_name,
+                "username": u.username,
+                "has_custom": has_custom,
+                "is_live_admin": True,
+                "live_perms": extract_member_promote_perms(m),
+            }
+            if has_custom and isinstance(custom_map[str(uid)], dict):
+                custom_map[str(uid)]["name"] = display_name
+                if u.username:
+                    custom_map[str(uid)]["username"] = u.username
+
+    for uid_str, info in custom_map.items():
+        if not str(uid_str).lstrip("-").isdigit():
+            continue
+        uid = int(uid_str)
+        if uid not in entries_by_uid:
+            entries_by_uid[uid] = {
+                "user_id": uid,
+                "name": (info.get("name") if isinstance(info, dict) else None) or f"User {uid}",
+                "username": info.get("username") if isinstance(info, dict) else None,
+                "has_custom": True,
+                "is_live_admin": False,
+                "live_perms": None,
+            }
+
+    # Custom profiles first, then alphabetical by display name
+    return sorted(
+        entries_by_uid.values(),
+        key=lambda e: (not e["has_custom"], (e["name"] or "").lower(), e["user_id"])
+    )
+
+
+def format_admperm_text(
+    chat_title: str,
+    s: Dict[str, Any],
+    live_admins: Optional[List[Any]] = None,
+    bot_id: Optional[int] = None,
+) -> str:
+    entries = _collect_admperm_entries(s, live_admins=live_admins, bot_id=bot_id)
+    if entries:
+        preview_lines = []
+        for entry in entries[:15]:
+            badge = "⭐ Custom" if entry["has_custom"] else "⚙️ Default/Live"
+            uname = f" (@{html.escape(entry['username'])})" if entry.get("username") else ""
+            preview_lines.append(
+                f"• <b>{html.escape(entry['name'])}</b>{uname} [<code>{entry['user_id']}</code>] — {badge}"
+            )
+        list_str = "\n".join(preview_lines)
+        if len(entries) > 15:
+            list_str += f"\n<i>...and {len(entries) - 15} more.</i>"
+    else:
+        list_str = "<i>No editable admins found yet. Tap '➕ Add Admin by ID / @username' below to configure a specific user.</i>"
+
+    return (
+        "<b>Manager</b>\n"
+        "👤 <b>Per-Admin Permissions</b>\n"
+        f"Group: <code>{html.escape(chat_title)}</code>\n\n"
+        "Select a specific admin below to customize their individual powers, or add any user by ID / @username:\n\n"
+        f"{list_str}\n\n"
+        "<i>⭐ = Custom profile saved | ⚙️ = Uses default or existing Telegram powers</i>"
+    )
+
+
+def generate_admperm_keyboard(
+    chat_id: int,
+    is_dm: bool = False,
+    live_admins: Optional[List[Any]] = None,
+    bot_id: Optional[int] = None,
+) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    entries = _collect_admperm_entries(s, live_admins=live_admins, bot_id=bot_id)
+
+    rows = []
+    for entry in entries[:16]:
+        uid = entry["user_id"]
+        badge = "⭐" if entry["has_custom"] else "⚙️"
+        short_name = entry["name"][:22]
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{badge} {short_name} ({uid})",
+                callback_data=f"{prefix}admsel:{chat_id}:{uid}"
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(text="➕ Add Admin by ID / @username", callback_data=f"{prefix}cust:admadd:{chat_id}")
+    ])
+    rows.append([
+        InlineKeyboardButton(text="🔄 Refresh Admins", callback_data=f"{prefix}menu:admperm:{chat_id}"),
+        InlineKeyboardButton(text="⬅️ Back", callback_data=f"{prefix}menu:promotepowers:{chat_id}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_admsel_text(
+    chat_title: str,
+    s: Dict[str, Any],
+    target_user_id: int,
+    target_name: Optional[str] = None,
+    target_username: Optional[str] = None,
+    preview_perms: Optional[Dict[str, bool]] = None,
+) -> str:
+    custom_map = _get_admin_custom_perms_map(s)
+    uid_key = str(target_user_id)
+    entry = custom_map.get(uid_key)
+    is_custom = isinstance(entry, dict) and isinstance(entry.get("perms"), dict)
+
+    disp_name = target_name or (entry.get("name") if isinstance(entry, dict) else None) or f"User {target_user_id}"
+    disp_uname = target_username or (entry.get("username") if isinstance(entry, dict) else None)
+    uname_str = f" (@{html.escape(disp_uname)})" if disp_uname else ""
+
+    if is_custom:
+        perms = _normalize_promote_perms(entry["perms"])
+        mode_str = "⭐ <b>Custom Per-Admin Profile</b>"
+    elif preview_perms is not None:
+        perms = _normalize_promote_perms(preview_perms)
+        mode_str = "⚙️ <b>Current Telegram / Default Baseline</b> (tap any toggle to save custom)"
+    else:
+        perms = _get_default_promote_perms(s)
+        mode_str = "⚙️ <b>Using Group Default Powers</b> (tap any toggle to customize)"
+
+    lines = []
+    for key, _, label, _ in PROMOTE_POWER_ITEMS:
+        st = "🟢 ON" if perms.get(key) else "⚪ OFF"
+        lines.append(f"• {label}: <b>{st}</b>")
+
+    return (
+        "<b>Manager</b>\n"
+        "👮 <b>Specific Admin Permissions</b>\n"
+        f"Group: <code>{html.escape(chat_title)}</code>\n"
+        f"Target: <b>{html.escape(disp_name)}</b>{uname_str} (<code>{target_user_id}</code>)\n"
+        f"Profile: {mode_str}\n\n"
+        + "\n".join(lines) + "\n\n"
+        "<i>Toggle rights below, then tap '🚀 Apply / Promote Now' to push changes immediately to Telegram, "
+        "or leave saved for future /promote commands.</i>"
+    )
+
+
+def generate_admsel_keyboard(
+    chat_id: int,
+    target_user_id: int,
+    s: Dict[str, Any],
+    is_dm: bool = False,
+    preview_perms: Optional[Dict[str, bool]] = None,
+) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    custom_map = _get_admin_custom_perms_map(s)
+    entry = custom_map.get(str(target_user_id))
+    is_custom = isinstance(entry, dict) and isinstance(entry.get("perms"), dict)
+
+    if is_custom:
+        perms = _normalize_promote_perms(entry["perms"])
+    elif preview_perms is not None:
+        perms = _normalize_promote_perms(preview_perms)
+    else:
+        perms = _get_default_promote_perms(s)
+
+    rows = []
+    pair: List[InlineKeyboardButton] = []
+    for key, code, label, _ in PROMOTE_POWER_ITEMS:
+        badge = "🟢" if perms.get(key) else "⚪"
+        pair.append(InlineKeyboardButton(
+            text=f"{badge} {label}",
+            callback_data=f"{prefix}ap:{code}:{chat_id}:{target_user_id}"
+        ))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    rows.append([
+        InlineKeyboardButton(text="🚀 Apply / Promote Now", callback_data=f"{prefix}admapply:{chat_id}:{target_user_id}"),
+    ])
+    action_row = [
+        InlineKeyboardButton(text="📋 Use Default Powers", callback_data=f"{prefix}admdef:{chat_id}:{target_user_id}"),
+    ]
+    if is_custom:
+        action_row.append(
+            InlineKeyboardButton(text="🗑️ Clear Custom", callback_data=f"{prefix}admdel:{chat_id}:{target_user_id}")
+        )
+    rows.append(action_row)
+    rows.append([
+        InlineKeyboardButton(text="⬅️ Back to Admin List", callback_data=f"{prefix}menu:admperm:{chat_id}"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def format_logchannel_text(chat_title: str, s: Dict[str, Any]) -> str:
@@ -3782,11 +4263,14 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
         sender_chat_id = message.sender_chat.id if message.sender_chat else None
         user_id = message.from_user.id if message.from_user else 0
 
-        # STRICT RULE: Settings are sent and visible ONLY to authorized admins
-        if not await check_can_setup_bot(bot, message.chat.id, user_id, sender_chat_id):
+        # STRICT RULE: Settings are accessible ONLY to Owner, Anonymous Admins, Exempt Admins,
+        # or Admins with 'Add Admins' right (who get Promote Powers access only).
+        can_full_setup = await check_can_setup_bot(bot, message.chat.id, user_id, sender_chat_id)
+        can_promote_powers = can_full_setup or await check_can_manage_promote_powers(bot, message.chat.id, user_id, sender_chat_id)
+        if not can_promote_powers:
             await send_ephemeral(
                 message,
-                "❌ <b>Settings Access Restricted:</b> Only the Chat Owner, Anonymous Admins, or Excepted Admins can configure settings.",
+                "❌ <b>Settings Access Restricted:</b> Only the Chat Owner, Anonymous Admins, Exempted Admins, or Add-Admins can configure settings.",
                 delay=5
             )
             return
@@ -3794,10 +4278,17 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
         chat_id = message.chat.id
         bot_user = await bot.get_me()
         bot_name = bot_user.first_name or "Manager"
-        choice_text = (
-            f"<b>{html.escape(bot_name)}</b>\n"
-            "Where do you want to open the settings menu?"
-        )
+        if can_full_setup:
+            choice_text = (
+                f"<b>{html.escape(bot_name)}</b>\n"
+                "Where do you want to open the settings menu?"
+            )
+        else:
+            choice_text = (
+                f"<b>{html.escape(bot_name)}</b>\n"
+                "👑 <b>Promote Powers Settings</b>\n"
+                "Where do you want to open Promote &amp; Admin Powers?"
+            )
         try:
             await message.answer(
                 choice_text,
@@ -3879,9 +4370,25 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                 target_cid = -int(raw_id) if not raw_id.startswith("-") else int(raw_id)
             except Exception:
                 target_cid = None
-            if target_cid and await check_can_setup_bot(bot, target_cid, user_id):
+            has_perm = False
+            if target_cid:
+                if subname_param == "admadd":
+                    has_perm = await check_can_manage_promote_powers(bot, target_cid, user_id)
+                else:
+                    has_perm = await check_can_setup_bot(bot, target_cid, user_id)
+            if target_cid and has_perm:
                 PENDING_CUSTOM_INPUT[user_id] = (target_cid, subname_param)
                 title = await get_cached_chat_title(bot, target_cid)
+                if subname_param == "admadd":
+                    await send_or_replace_dm_settings(
+                        bot,
+                        user_id,
+                        f"👤 <b>Add Specific Admin Permissions</b>\n\n"
+                        f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                        f"Send the target user's <b>User ID</b> (e.g. <code>123456789</code>), <b>@username</b>, or <b>forward a message</b> from them.\n\n"
+                        f"<i>Send /cancel to abort.</i>"
+                    )
+                    return
                 if subname_param in ("msglength", "message_length", "length"):
                     await send_or_replace_dm_settings(
                         bot,
@@ -3953,12 +4460,21 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                     return
                 except Exception:
                     pass
+            elif await check_can_manage_promote_powers(bot, target_cid, user_id):
+                title = await get_cached_chat_title(bot, target_cid)
+                text = format_promotepowers_text(title, CHAT_SETTINGS[target_cid])
+                kb = generate_promotepowers_keyboard(target_cid, is_dm=True, can_full_setup=False)
+                try:
+                    await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+                    return
+                except Exception:
+                    pass
             else:
                 await send_or_replace_dm_settings(
                     bot,
                     user_id,
                     "❌ <b>Access Denied:</b> You are not authorized to configure settings for this group.\n"
-                    "Only the Group Owner, Anonymous Admins, or Exempted Admins can configure settings."
+                    "Only the Group Owner, Anonymous Admins, Exempted Admins, or Add-Admins (for Promote Powers) can configure settings."
                 )
                 return
 
@@ -3967,7 +4483,7 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
         authorized_chats = []
         known_cids = {cid for cid in CHAT_SETTINGS.keys() if cid < 0}
         for cid in known_cids:
-            if await check_can_setup_bot(bot, cid, user_id):
+            if await check_can_setup_bot(bot, cid, user_id) or await check_can_manage_promote_powers(bot, cid, user_id):
                 title = await get_cached_chat_title(bot, cid)
                 authorized_chats.append((cid, title))
 
@@ -4081,7 +4597,7 @@ async def handle_dm_manage_settings(query: CallbackQuery, bot: Bot) -> None:
             print(f"[DM SETTINGS NOTICE] MongoDB lookup: {e}")
 
     for cid in known_cids:
-        if await check_can_setup_bot(bot, cid, user_id):
+        if await check_can_setup_bot(bot, cid, user_id) or await check_can_manage_promote_powers(bot, cid, user_id):
             title = await get_cached_chat_title(bot, cid)
             authorized_chats.append((cid, title))
 
@@ -4097,7 +4613,7 @@ async def handle_dm_manage_settings(query: CallbackQuery, bot: Bot) -> None:
         text = (
             "⚙️ <b>Your Managed Groups:</b>\n\n"
             "👉 <i>Select the group chat you want to configure:</i>\n\n"
-            "<i>Note: Only groups where you are the Owner, Anonymous Admin, or Excepted Admin appear here.</i>"
+            "<i>Note: Groups where you are Owner, Anonymous Admin, Exempt Admin, or Add-Admin (Promote Powers) appear here.</i>"
         )
         try:
             await query.message.edit_text(
@@ -4141,37 +4657,26 @@ async def handle_dm_select_group(query: CallbackQuery, bot: Bot) -> None:
     user_id = query.from_user.id
     LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
 
-    if not await check_can_setup_bot(bot, chat_id, user_id):
+    chat_title = await get_cached_chat_title(bot, chat_id)
+    if await check_can_setup_bot(bot, chat_id, user_id):
+        text = format_settings_hub_text(chat_title)
+        kb = generate_settings_page1_keyboard(chat_id, is_dm=True)
+    elif await check_can_manage_promote_powers(bot, chat_id, user_id):
+        text = format_promotepowers_text(chat_title, CHAT_SETTINGS[chat_id])
+        kb = generate_promotepowers_keyboard(chat_id, is_dm=True, can_full_setup=False)
+    else:
         await query.answer("❌ You are not an authorized admin for this group.", show_alert=True)
         return
 
-    chat_title = await get_cached_chat_title(bot, chat_id)
-    text = format_settings_hub_text(chat_title)
     try:
         await query.message.edit_text(
             text,
-            reply_markup=generate_settings_page1_keyboard(chat_id, is_dm=True),
+            reply_markup=kb,
             parse_mode=ParseMode.HTML
         )
     except Exception:
         pass
     await query.answer(f"Switched to {chat_title}")
-
-    if not await check_can_setup_bot(bot, chat_id, user_id):
-        await query.answer("❌ You are not an authorized admin for this group.", show_alert=True)
-        return
-
-    chat_title = await get_cached_chat_title(bot, chat_id)
-    text = format_settings_hub_text(chat_title)
-    try:
-        await query.message.edit_text(
-            text,
-            reply_markup=generate_settings_page1_keyboard(chat_id, is_dm=True),
-            parse_mode=ParseMode.HTML
-        )
-    except Exception:
-        pass
-    await query.answer()
 
 
 @router.callback_query(F.data == "dm:info")
@@ -4226,7 +4731,7 @@ async def handle_dm_help_callback(query: CallbackQuery) -> None:
         "• <code>/unban</code> - Revoke member ban\n"
         "• <code>/kick</code> - Remove user from group (allows rejoining)\n"
         "• <code>/dkick</code> - Delete replied message + Remove user\n"
-        "• <code>/promote</code> - Elevate to admin with 0 custom rights\n"
+        "• <code>/promote</code> - Elevate to admin with configured default/custom powers\n"
         "• <code>/demote</code> - Strip all administrator rights\n"
         "• <code>/warn [reason]</code> - Issue warning increment with automated ceiling\n"
         "• <code>/resetwarn</code> - Clear user warning counter\n"
@@ -4317,18 +4822,58 @@ def render_submenu(subname: str, chat_title: str, s: Dict[str, Any], chat_id: in
         return format_channels_text(chat_title, s), generate_channels_keyboard(chat_id, is_dm=is_dm)
     elif subname == "permissions":
         return format_permissions_text(chat_title, s), generate_permissions_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "promotepowers":
+        return format_promotepowers_text(chat_title, s), generate_promotepowers_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "defperm":
+        return format_defperm_text(chat_title, s), generate_defperm_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "admperm":
+        return format_admperm_text(chat_title, s), generate_admperm_keyboard(chat_id, is_dm=is_dm)
     elif subname == "logchannel":
         return format_logchannel_text(chat_title, s), generate_logchannel_keyboard(chat_id, is_dm=is_dm)
     else:
         return format_settings_hub_text(chat_title), generate_settings_page1_keyboard(chat_id, is_dm=is_dm)
 
 
+async def render_submenu_with_bot(
+    bot: Bot,
+    subname: str,
+    chat_title: str,
+    s: Dict[str, Any],
+    chat_id: int,
+    is_dm: bool,
+    can_full_setup: bool = True,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """
+    Async submenu renderer for screens that benefit from live Telegram API metadata
+    (e.g. fetching live group admins in Per-Admin Permissions).
+    """
+    if subname == "promotepowers":
+        return format_promotepowers_text(chat_title, s), generate_promotepowers_keyboard(
+            chat_id, is_dm=is_dm, can_full_setup=can_full_setup
+        )
+    if subname == "admperm":
+        live_admins = None
+        bot_id = BOT_IDENTITY.get("id")
+        try:
+            live_admins = await bot.get_chat_administrators(chat_id)
+            if not bot_id:
+                me = await bot.get_me()
+                bot_id = me.id
+        except Exception:
+            live_admins = None
+        return (
+            format_admperm_text(chat_title, s, live_admins=live_admins, bot_id=bot_id),
+            generate_admperm_keyboard(chat_id, is_dm=is_dm, live_admins=live_admins, bot_id=bot_id),
+        )
+    return render_submenu(subname, chat_title, s, chat_id, is_dm)
+
+
 @router.callback_query(F.data.regexp(r"^(set|dm|cfg):"))
 async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     """
     Handles interactive settings configuration clicks (both in-group and from private DMs).
-    Guarded strictly by check_can_setup_bot (Owner, Anonymous Admin, Excepted Admin).
-    Provides deep modular customization for all violation limits, punishments, and features.
+    Guarded strictly by check_can_setup_bot (Owner, Anonymous Admin, Excepted Admin),
+    with Promote Powers actions additionally accessible to Add-Admins (can_promote_members).
     """
     if query.data in ("dm:switch_group", "dm:refresh_groups"):
         await handle_dm_manage_settings(query, bot)
@@ -4342,6 +4887,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     action = parts[1]
     subname = None
     chat_id = 0
+    target_uid = 0
 
     # Parse parameters based on action type
     if action in ("open_here", "close", "toggle_rules_perm"):
@@ -4350,13 +4896,38 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         except ValueError:
             await query.answer()
             return
-    elif action in ("page", "menu", "cust"):
+    elif action in ("page", "menu", "cust", "dp_preset"):
         subname = parts[2]
         try:
             chat_id = int(parts[3])
         except ValueError:
             await query.answer()
             return
+    elif action == "dp":
+        key = parts[2]
+        try:
+            chat_id = int(parts[3])
+        except ValueError:
+            await query.answer()
+            return
+        subname = "defperm"
+    elif action in ("admsel", "admapply", "admdef", "admdel"):
+        try:
+            chat_id = int(parts[2])
+            target_uid = int(parts[3])
+        except (ValueError, IndexError):
+            await query.answer()
+            return
+        subname = "admsel"
+    elif action == "ap":
+        key = parts[2]
+        try:
+            chat_id = int(parts[3])
+            target_uid = int(parts[4])
+        except (ValueError, IndexError):
+            await query.answer()
+            return
+        subname = "admsel"
     elif action in ("setlen", "setwarndur", "setwarnexp"):
         # format: prefix:setlen:<val>:<chat_id> | prefix:setwarndur:<sec>:<chat_id> | prefix:setwarnexp:<sec>:<chat_id>
         try:
@@ -4386,10 +4957,30 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     user_id = query.from_user.id
     sender_chat_id = query.message.sender_chat.id if query.message and query.message.sender_chat else None
 
-    # STRICT ACCESS CONTROL: Only Owner, Anonymous Admins, or Excepted Admins can configure settings
-    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
-        await query.answer("❌ Only the Chat Owner, Anonymous Admins, or Excepted Admins can configure settings.", show_alert=True)
-        return
+    # STRICT ACCESS CONTROL:
+    # - Promote Powers & Per-Admin Permissions are accessible ONLY to Owner, Anonymous Admin,
+    #   Exempt Admin, OR Admin with 'Add Admins' (can_promote_members) right.
+    # - All other group settings remain strictly restricted to Owner, Anonymous Admin, or Exempt Admin.
+    is_promote_powers_action = (
+        action in ("dp", "dp_preset", "admsel", "ap", "admapply", "admdef", "admdel")
+        or (action == "menu" and subname in ("promotepowers", "defperm", "admperm"))
+        or (action == "cust" and subname == "admadd")
+    )
+    can_full_setup = await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id)
+    can_promote_powers = can_full_setup or await check_can_manage_promote_powers(bot, chat_id, user_id, sender_chat_id)
+
+    if action in ("open_here", "close"):
+        if not can_promote_powers:
+            await query.answer("❌ Only the Chat Owner, Anonymous Admins, Exempted Admins, or Add-Admins can access this.", show_alert=True)
+            return
+    elif is_promote_powers_action:
+        if not can_promote_powers:
+            await query.answer("🔒 Restricted: Only Exempted Admins or Admins with 'Add Admins' right can configure Promote Powers.", show_alert=True)
+            return
+    else:
+        if not can_full_setup:
+            await query.answer("❌ Only the Chat Owner, Anonymous Admins, or Excepted Admins can configure settings.", show_alert=True)
+            return
 
     s = CHAT_SETTINGS[chat_id]
     is_dm = query.message.chat.type == ChatType.PRIVATE if query.message else False
@@ -4399,8 +4990,12 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 
     # 1. Open Here (Group inline expansion)
     if action == "open_here":
-        text = format_settings_hub_text(chat_title)
-        kb = generate_settings_page1_keyboard(chat_id, is_dm=False)
+        if can_full_setup:
+            text = format_settings_hub_text(chat_title)
+            kb = generate_settings_page1_keyboard(chat_id, is_dm=False)
+        else:
+            text = format_promotepowers_text(chat_title, s)
+            kb = generate_promotepowers_keyboard(chat_id, is_dm=False, can_full_setup=False)
         try:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
@@ -4435,12 +5030,194 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 
     # 4. Submenu Navigation
     if action == "menu":
-        text, kb = render_submenu(subname, chat_title, s, chat_id, is_dm)
+        text, kb = await render_submenu_with_bot(
+            bot, subname, chat_title, s, chat_id, is_dm, can_full_setup=can_full_setup
+        )
         try:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
         await query.answer()
+        return
+
+    # 4B. Default Promote Permissions Toggle & Presets
+    if action == "dp":
+        perm_key = PROMOTE_CODE_TO_KEY.get(key)
+        if not perm_key:
+            await query.answer("Invalid permission.")
+            return
+        def_perms = _get_default_promote_perms(s)
+        def_perms[perm_key] = not def_perms.get(perm_key, False)
+        s["default_promote_perms"] = def_perms
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = render_submenu("defperm", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        lbl = PROMOTE_KEY_TO_LABEL.get(perm_key, perm_key)
+        await query.answer(f"Default {lbl}: {'ON' if def_perms[perm_key] else 'OFF'}")
+        return
+
+    if action == "dp_preset":
+        if subname == "mod":
+            s["default_promote_perms"] = {
+                "can_delete_messages": True,
+                "can_restrict_members": True,
+                "can_pin_messages": True,
+                "can_invite_users": True,
+                "can_manage_video_chats": False,
+                "can_change_info": False,
+                "can_manage_topics": False,
+                "can_promote_members": False,
+                "is_anonymous": False,
+            }
+            preset_lbl = "Standard Moderator"
+        elif subname == "full":
+            s["default_promote_perms"] = {
+                key: (key != "is_anonymous") for key, _, _, _ in PROMOTE_POWER_ITEMS
+            }
+            preset_lbl = "Full Admin"
+        else:
+            s["default_promote_perms"] = {key: False for key, _, _, _ in PROMOTE_POWER_ITEMS}
+            preset_lbl = "Basic (0 extra powers)"
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = render_submenu("defperm", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Preset applied: {preset_lbl}")
+        return
+
+    # 4C. Per-Admin Specific Permissions Selection, Toggle, Apply & Reset
+    if action == "admsel":
+        preview_perms = None
+        disp_name = None
+        disp_uname = None
+        custom_map = _get_admin_custom_perms_map(s)
+        uid_key = str(target_uid)
+        if uid_key not in custom_map:
+            try:
+                member = await bot.get_chat_member(chat_id=chat_id, user_id=target_uid)
+                if getattr(member, "user", None):
+                    disp_name = member.user.full_name or member.user.first_name
+                    disp_uname = member.user.username
+                if isinstance(member, ChatMemberAdministrator):
+                    preview_perms = extract_member_promote_perms(member)
+            except Exception:
+                pass
+        text = format_admsel_text(
+            chat_title, s, target_uid,
+            target_name=disp_name, target_username=disp_uname, preview_perms=preview_perms
+        )
+        kb = generate_admsel_keyboard(chat_id, target_uid, s, is_dm=is_dm, preview_perms=preview_perms)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer()
+        return
+
+    if action == "ap":
+        perm_key = PROMOTE_CODE_TO_KEY.get(key)
+        if not perm_key:
+            await query.answer("Invalid permission code.")
+            return
+        custom_map = _get_admin_custom_perms_map(s)
+        uid_key = str(target_uid)
+        if uid_key not in custom_map or not isinstance(custom_map[uid_key], dict):
+            base_perms = _get_default_promote_perms(s)
+            disp_name = f"User {target_uid}"
+            disp_uname = None
+            try:
+                member = await bot.get_chat_member(chat_id=chat_id, user_id=target_uid)
+                if getattr(member, "user", None):
+                    disp_name = member.user.full_name or member.user.first_name or disp_name
+                    disp_uname = member.user.username
+                if isinstance(member, ChatMemberAdministrator):
+                    base_perms = extract_member_promote_perms(member)
+            except Exception:
+                pass
+            custom_map[uid_key] = {
+                "name": disp_name,
+                "username": disp_uname,
+                "perms": base_perms,
+                "updated_at": time.time(),
+            }
+        entry = custom_map[uid_key]
+        perms = _normalize_promote_perms(entry.get("perms"))
+        perms[perm_key] = not perms.get(perm_key, False)
+        entry["perms"] = perms
+        entry["updated_at"] = time.time()
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+
+        text = format_admsel_text(chat_title, s, target_uid)
+        kb = generate_admsel_keyboard(chat_id, target_uid, s, is_dm=is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        lbl = PROMOTE_KEY_TO_LABEL.get(perm_key, perm_key)
+        await query.answer(f"{lbl}: {'ON' if perms[perm_key] else 'OFF'}")
+        return
+
+    if action == "admapply":
+        perms, is_custom = resolve_promote_permissions(s, target_uid)
+        try:
+            await apply_admin_permissions(bot, chat_id, target_uid, perms)
+            ADMIN_CACHE.pop((chat_id, target_uid), None)
+            DatabaseService.log_moderation_background(
+                chat_id, user_id, target_uid, "promote_update",
+                reason="Settings Apply", metadata={"custom": is_custom, "perms": perms}
+            )
+            await query.answer("✅ Admin permissions applied live in Telegram!", show_alert=True)
+        except Exception as e:
+            await query.answer(f"❌ Failed: {str(e)[:180]}", show_alert=True)
+        return
+
+    if action == "admdef":
+        custom_map = _get_admin_custom_perms_map(s)
+        uid_key = str(target_uid)
+        existing = custom_map.get(uid_key) if isinstance(custom_map.get(uid_key), dict) else {}
+        disp_name = existing.get("name") or f"User {target_uid}"
+        disp_uname = existing.get("username")
+        if disp_name == f"User {target_uid}":
+            try:
+                member = await bot.get_chat_member(chat_id=chat_id, user_id=target_uid)
+                if getattr(member, "user", None):
+                    disp_name = member.user.full_name or member.user.first_name or disp_name
+                    disp_uname = member.user.username
+            except Exception:
+                pass
+        custom_map[uid_key] = {
+            "name": disp_name,
+            "username": disp_uname,
+            "perms": _get_default_promote_perms(s),
+            "updated_at": time.time(),
+        }
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text = format_admsel_text(chat_title, s, target_uid)
+        kb = generate_admsel_keyboard(chat_id, target_uid, s, is_dm=is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Copied Group Default Powers to this admin's profile.")
+        return
+
+    if action == "admdel":
+        custom_map = _get_admin_custom_perms_map(s)
+        custom_map.pop(str(target_uid), None)
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = await render_submenu_with_bot(
+            bot, "admperm", chat_title, s, chat_id, is_dm, can_full_setup=can_full_setup
+        )
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Custom profile removed. Will use Default Promote Powers.")
         return
 
     # 5. Generic Boolean Toggle
@@ -4548,6 +5325,16 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
                     parse_mode=ParseMode.HTML
                 )
                 await query.answer("Enter custom duration in PM...")
+                return
+            if subname == "admadd":
+                await query.message.answer(
+                    f"👤 <b>Add Specific Admin Permissions</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                    f"Send the target user's <b>User ID</b> (e.g. <code>123456789</code>), <b>@username</b>, or <b>forward a message</b> from them.\n\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                await query.answer("Send target User ID or @username in PM...")
                 return
             nice_name = subname.replace("_", " ").title()
             await query.message.answer(
@@ -5357,11 +6144,16 @@ async def handle_dm_cancel_input(message: Message) -> None:
     if user_id in PENDING_CUSTOM_INPUT:
         chat_id, subname = PENDING_CUSTOM_INPUT.pop(user_id)
         cancelled = True
-        back_data = f"set:menu:{subname}:{chat_id}" if subname != "main" else f"set:page:1:{chat_id}"
+        if subname == "admadd":
+            back_data = f"dm:menu:admperm:{chat_id}"
+            back_label = "👤 Return to Per-Admin Permissions"
+        else:
+            back_data = f"set:menu:{subname}:{chat_id}" if subname != "main" else f"set:page:1:{chat_id}"
+            back_label = f"⚙️ Return to {subname.capitalize()} Settings"
         await message.answer(
             f"❌ Custom {subname} configuration cancelled.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"⚙️ Return to {subname.capitalize()} Settings", callback_data=back_data)],
+                [InlineKeyboardButton(text=back_label, callback_data=back_data)],
                 [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
             ])
         )
@@ -5382,18 +6174,121 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
     # 1. Handle PENDING_CUSTOM_INPUT (Rules, Welcome, Goodbye, etc.)
     if user_id in PENDING_CUSTOM_INPUT:
         chat_id, subname = PENDING_CUSTOM_INPUT.pop(user_id)
-        if not await check_can_setup_bot(bot, chat_id, user_id):
+        if subname == "admadd":
+            authorized = await check_can_manage_promote_powers(bot, chat_id, user_id)
+        else:
+            authorized = await check_can_setup_bot(bot, chat_id, user_id)
+        if not authorized:
             await message.answer("❌ You are no longer authorized to manage settings for this group.")
             return
 
-        custom_text = message.text.strip()
-        if len(custom_text) > 2000:
+        custom_text = (message.text or "").strip()
+        if subname != "admadd" and len(custom_text) > 2000:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
             await message.answer("❌ Text too long (maximum 2000 characters). Please send a shorter text.")
             return
 
         s = CHAT_SETTINGS[chat_id]
         chat_title = await get_cached_chat_title(bot, chat_id)
+
+        if subname == "admadd":
+            target_id: Optional[int] = None
+            target_name: Optional[str] = None
+            target_username: Optional[str] = None
+
+            # 1. Forwarded message origin / forward_from
+            fwd_origin = getattr(message, "forward_origin", None)
+            if fwd_origin and getattr(fwd_origin, "sender_user", None):
+                fu = fwd_origin.sender_user
+                target_id = fu.id
+                target_name = fu.full_name or fu.first_name
+                target_username = fu.username
+            elif getattr(message, "forward_from", None):
+                fu = message.forward_from
+                target_id = fu.id
+                target_name = fu.full_name or fu.first_name
+                target_username = fu.username
+            elif message.entities:
+                for entity in message.entities:
+                    if entity.type == "text_mention" and entity.user:
+                        target_id = entity.user.id
+                        target_name = entity.user.full_name or entity.user.first_name
+                        target_username = entity.user.username
+                        break
+
+            # 2. Numeric ID or @username from text
+            if not target_id and custom_text:
+                first_tok = custom_text.split()[0].strip()
+                clean_tok = first_tok.lstrip("@")
+                if clean_tok.isdigit():
+                    target_id = int(clean_tok)
+                else:
+                    handle = clean_tok.lower()
+                    if handle in USERNAME_CACHE:
+                        target_id, target_name = USERNAME_CACHE[handle]
+                        target_username = clean_tok
+                    else:
+                        try:
+                            admins = await bot.get_chat_administrators(chat_id)
+                            for adm in admins:
+                                if adm.user and adm.user.username and adm.user.username.lower() == handle:
+                                    target_id = adm.user.id
+                                    target_name = adm.user.full_name or adm.user.first_name
+                                    target_username = adm.user.username
+                                    break
+                        except Exception:
+                            pass
+                        if not target_id:
+                            try:
+                                cinfo = await bot.get_chat(f"@{clean_tok}")
+                                if cinfo and cinfo.id:
+                                    target_id = cinfo.id
+                                    target_name = getattr(cinfo, "full_name", None) or cinfo.first_name or cinfo.title or f"@{clean_tok}"
+                                    target_username = getattr(cinfo, "username", None) or clean_tok
+                            except Exception:
+                                pass
+
+            if not target_id or target_id <= 0:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, "admadd")
+                await message.answer(
+                    "❌ <b>Could not resolve target user.</b>\n\n"
+                    "Please send a valid positive <b>User ID</b> (e.g. <code>123456789</code>), "
+                    "a public <b>@username</b>, or <b>forward a message</b> from that user.\n\n"
+                    "<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                return
+
+            preview_perms = None
+            try:
+                member = await bot.get_chat_member(chat_id=chat_id, user_id=target_id)
+                if getattr(member, "user", None):
+                    target_name = member.user.full_name or member.user.first_name or target_name
+                    target_username = member.user.username or target_username
+                if isinstance(member, ChatMemberAdministrator):
+                    preview_perms = extract_member_promote_perms(member)
+            except Exception:
+                pass
+
+            custom_map = _get_admin_custom_perms_map(s)
+            uid_key = str(target_id)
+            if uid_key not in custom_map:
+                custom_map[uid_key] = {
+                    "name": target_name or f"User {target_id}",
+                    "username": target_username,
+                    "perms": preview_perms if preview_perms is not None else _get_default_promote_perms(s),
+                    "updated_at": time.time(),
+                }
+            elif target_name:
+                custom_map[uid_key]["name"] = target_name
+                if target_username:
+                    custom_map[uid_key]["username"] = target_username
+
+            DatabaseService.save_settings_background(chat_id, chat_title, s)
+            text = format_admsel_text(chat_title, s, target_id, target_name=target_name, target_username=target_username)
+            kb = generate_admsel_keyboard(chat_id, target_id, s, is_dm=True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
 
         # Broadcast text processing in private DM
         if subname.startswith("broadcast:"):
@@ -6476,7 +7371,7 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="dban", description="Delete message & ban violator"),
         BotCommand(command="tban", description="Temporary ban with auto-unban"),
         BotCommand(command="unban", description="Revoke member ban"),
-        BotCommand(command="promote", description="Elevate to admin (0 custom rights)"),
+        BotCommand(command="promote", description="Promote user with configured admin powers"),
         BotCommand(command="demote", description="Strip administrator privileges"),
         BotCommand(command="warn", description="Issue warning with auto-enforcement"),
         BotCommand(command="resetwarn", description="Clear user warning counter"),
