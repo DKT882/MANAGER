@@ -5431,7 +5431,7 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                         user_id,
                         f"😀 <b>Configure Custom Mention Emoji</b>\n\n"
                         f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
-                        f"Send the emoji you want to use for clickable mentions (default: <code>{DEFAULT_MENTION_EMOJI}</code>).\n"
+                        f"Send the emoji you want to use for clickable mentions, or send <code>random</code> for varied emojis (default: <code>{_format_mention_emoji_display(DEFAULT_MENTION_EMOJI)}</code>).\n"
                         f"<i>Send /cancel to abort.</i>"
                     )
                     return
@@ -6961,7 +6961,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
                 await query.message.answer(
                     f"😀 <b>Configure Custom Mention Emoji</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
-                    f"Send the emoji you want to use for clickable mentions (default: <code>{DEFAULT_MENTION_EMOJI}</code>).\n"
+                    f"Send the emoji you want to use for clickable mentions, or send <code>random</code> for varied emojis (default: <code>{_format_mention_emoji_display(DEFAULT_MENTION_EMOJI)}</code>).\n"
                     f"<i>Send /cancel to abort.</i>",
                     parse_mode=ParseMode.HTML
                 )

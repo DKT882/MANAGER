@@ -23,8 +23,8 @@ from .mtproto_client import MTProtoBotClient, redact_secrets
 
 logger = logging.getLogger("Manager.MentionAll")
 
-DEFAULT_MENTION_EMOJI = "👊"
 RANDOM_EMOJI_MODE = "random"
+DEFAULT_MENTION_EMOJI = RANDOM_EMOJI_MODE
 RANDOM_MENTION_EMOJI_POOL: Tuple[str, ...] = (
     "👊", "🔔", "📢", "🔥", "⚡", "👋", "🎯", "🚨",
     "💥", "✨", "🚀", "👀", "🌟", "📌", "🎉", "🛡️",

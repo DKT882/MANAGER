@@ -653,6 +653,8 @@ class TestMentionAllEngineAndScheduler(unittest.IsolatedAsyncioTestCase):
         chat_id = self.chat_a
         admin_id = 1111
         bot.CHAT_SETTINGS[chat_id] = bot.DEFAULT_CHAT_CONFIG.copy()
+        self.assertEqual(bot.DEFAULT_CHAT_CONFIG["mention_emoji"], RANDOM_EMOJI_MODE)
+        self.assertEqual(ChatSettingsModel(chat_id=chat_id).mention_emoji, RANDOM_EMOJI_MODE)
         bot.PENDING_CUSTOM_INPUT.clear()
         bot.PENDING_MENTION_CONFIRM.clear()
 

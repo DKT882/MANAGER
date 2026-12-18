@@ -177,7 +177,7 @@ class ChatSettingsModel(BaseModel):
     )
     # Mention-All Settings
     mention_all_enabled: bool = Field(default=True, description="Master/emergency toggle for Mention-All in this chat")
-    mention_emoji: str = Field(default="👊", description="Emoji used for clickable batch mentions")
+    mention_emoji: str = Field(default="random", description="Emoji used for clickable batch mentions ('random' or custom emoji)")
     mention_link_preview: bool = Field(default=True, description="Enable native Telegram webpage preview in Mention-All announcements")
     mention_cooldown_sec: int = Field(default=30, ge=0, le=86400, description="Per-group cooldown seconds between manual Mention-All runs")
     mention_notify_dm: bool = Field(default=True, description="Send private DM reports to triggering admin on Mention-All status/limitations")
@@ -266,7 +266,7 @@ class ChatSettingsModel(BaseModel):
                 if str(k).lstrip("-").isdigit()
             },
             "mention_all_enabled": getattr(self, "mention_all_enabled", True),
-            "mention_emoji": (getattr(self, "mention_emoji", "👊") or "👊"),
+            "mention_emoji": (getattr(self, "mention_emoji", "random") or "random"),
             "mention_link_preview": getattr(self, "mention_link_preview", True),
             "mention_cooldown_sec": int(getattr(self, "mention_cooldown_sec", 30)),
             "mention_notify_dm": getattr(self, "mention_notify_dm", True),
@@ -379,7 +379,7 @@ class ChatSettingsModel(BaseModel):
             default_promote_perms=normalize_promote_perms_dict(mem_dict.get("default_promote_perms")),
             admin_custom_perms=clean_admin_custom,
             mention_all_enabled=bool(mem_dict.get("mention_all_enabled", True)),
-            mention_emoji=str(mem_dict.get("mention_emoji", "👊") or "👊"),
+            mention_emoji=str(mem_dict.get("mention_emoji", "random") or "random"),
             mention_link_preview=bool(mem_dict.get("mention_link_preview", True)),
             mention_cooldown_sec=max(0, min(86400, int(mem_dict.get("mention_cooldown_sec", 30)))),
             mention_notify_dm=bool(mem_dict.get("mention_notify_dm", True)),
@@ -505,7 +505,7 @@ class MentionScheduleModel(BaseModel):
     announcement_text: str = Field(default="", description="Optional announcement text/links/HTML")
     next_run_at: Optional[datetime] = Field(default=None, description="Next scheduled execution UTC timestamp")
     last_run_at: Optional[datetime] = Field(default=None, description="Most recent execution UTC timestamp")
-    mention_emoji: str = Field(default="👊", description="Mention emoji configured for schedule")
+    mention_emoji: str = Field(default="random", description="Mention emoji configured for schedule")
     link_preview: bool = Field(default=True, description="Native Telegram link preview setting")
     creator_id: int = Field(default=0, description="Authorized administrator user ID who created/updated schedule")
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
