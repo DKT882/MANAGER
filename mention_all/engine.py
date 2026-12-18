@@ -10,6 +10,7 @@ import asyncio
 import html
 import logging
 import os
+import random
 import re
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,11 @@ from .mtproto_client import MTProtoBotClient, redact_secrets
 logger = logging.getLogger("Manager.MentionAll")
 
 DEFAULT_MENTION_EMOJI = "👊"
+RANDOM_EMOJI_MODE = "random"
+RANDOM_MENTION_EMOJI_POOL: Tuple[str, ...] = (
+    "👊", "🔔", "📢", "🔥", "⚡", "👋", "🎯", "🚨",
+    "💥", "✨", "🚀", "👀", "🌟", "📌", "🎉", "🛡️",
+)
 MENTION_BATCH_SIZE = 10
 DEFAULT_BATCH_INTERVAL_SEC = 2.5  # Strict 2-3s interval between batches
 
@@ -40,12 +46,14 @@ def utf16_len(text: str) -> int:
 
 def validate_mention_emoji(raw: str) -> Optional[str]:
     """
-    Validates a custom mention emoji string.
+    Validates a custom mention emoji string or the special 'random' mode.
     Rejects empty strings, whitespace/newlines, command prefixes, or overly long text.
     """
     cleaned = (raw or "").strip()
     if not cleaned:
         return None
+    if cleaned.lower() == RANDOM_EMOJI_MODE:
+        return RANDOM_EMOJI_MODE
     if any(ch.isspace() for ch in cleaned):
         return None
     if cleaned.startswith(("/", "@", "http://", "https://")):
@@ -235,10 +243,13 @@ def build_batch_message(
     - Space-separated clickable emoji mentions (no visible names, usernames, IDs, or batch headers)
     """
     emoji = validate_mention_emoji(mention_emoji) or DEFAULT_MENTION_EMOJI
-    emoji_u16 = utf16_len(emoji)
-    space_u16 = utf16_len(" ")
+    if emoji == RANDOM_EMOJI_MODE:
+        per_member_emojis = [random.choice(RANDOM_MENTION_EMOJI_POOL) for _ in members]
+    else:
+        per_member_emojis = [emoji for _ in members]
 
-    emoji_line = " ".join(emoji for _ in members)
+    space_u16 = utf16_len(" ")
+    emoji_line = " ".join(per_member_emojis)
     ann = (announcement_text or "").rstrip()
 
     # Telegram message max length guard (4096 chars)
@@ -276,12 +287,13 @@ def build_batch_message(
         cur_off = 0
 
     all_entities: List[Any] = list(clipped_entities)
-    for member in members:
+    for member, mem_emoji in zip(members, per_member_emojis):
+        mem_u16 = utf16_len(mem_emoji)
         if not force_text_url_fallback and member.access_hash:
             all_entities.append(
                 types.InputMessageEntityMentionName(
                     offset=cur_off,
-                    length=emoji_u16,
+                    length=mem_u16,
                     user_id=types.InputUser(user_id=member.user_id, access_hash=member.access_hash),
                 )
             )
@@ -289,11 +301,11 @@ def build_batch_message(
             all_entities.append(
                 types.MessageEntityTextUrl(
                     offset=cur_off,
-                    length=emoji_u16,
+                    length=mem_u16,
                     url=f"tg://user?id={member.user_id}",
                 )
             )
-        cur_off += emoji_u16 + space_u16
+        cur_off += mem_u16 + space_u16
 
     return full_text, all_entities
 

@@ -70,6 +70,7 @@ from aiogram.methods.base import TelegramType
 from database import DatabaseService, MongoDBManager
 from mention_all import (
     DEFAULT_MENTION_EMOJI,
+    RANDOM_EMOJI_MODE,
     MentionAllManager,
     MentionScheduler,
     convert_aiogram_entities_to_telethon,
@@ -4581,10 +4582,17 @@ def generate_logchannel_keyboard(chat_id: int, is_dm: bool = False) -> InlineKey
 # MENTION-ALL SETTINGS UI (HUB, EMOJI, NOTIFICATIONS, STATUS & SCHEDULER)
 # ==============================================================================
 
+def _format_mention_emoji_display(emoji_val: Optional[str]) -> str:
+    val = (emoji_val or DEFAULT_MENTION_EMOJI).strip()
+    if val.lower() == RANDOM_EMOJI_MODE:
+        return "🎲 Random (varied per mention)"
+    return val
+
+
 def format_mentionall_text(chat_title: str, s: Dict[str, Any], chat_id: int = 0) -> str:
     enabled = s.get("mention_all_enabled", True)
     status_str = "🟢 ACTIVE" if enabled else "🔴 DISABLED (Emergency Off)"
-    emoji = s.get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI
+    emoji_display = _format_mention_emoji_display(s.get("mention_emoji", DEFAULT_MENTION_EMOJI))
     preview_str = "🟢 Enabled" if s.get("mention_link_preview", True) else "⚪ Disabled"
     cd = int(s.get("mention_cooldown_sec", 30))
     optouts_cnt = len(s.get("mention_optout_ids", []))
@@ -4602,7 +4610,7 @@ def format_mentionall_text(chat_title: str, s: Dict[str, Any], chat_id: int = 0)
         "📢 <b>Mention All</b>\n"
         f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
         f"• <b>Status:</b> {status_str} | <b>Op:</b> <code>{op_str}</code>\n"
-        f"• <b>Mention Emoji:</b> {html.escape(emoji)}\n"
+        f"• <b>Mention Emoji:</b> {html.escape(emoji_display)}\n"
         f"• <b>Link Preview:</b> {preview_str}\n"
         f"• <b>Cooldown:</b> <code>{cd}s</code> | <b>Opt-Outs:</b> <code>{optouts_cnt}</code>\n"
         f"• <b>Auto Schedule:</b> {sched_str}\n\n"
@@ -4638,26 +4646,29 @@ def generate_mentionall_keyboard(chat_id: int, is_dm: bool = False) -> InlineKey
 
 
 def format_maemoji_text(chat_title: str, s: Dict[str, Any]) -> str:
-    cur = s.get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI
+    cur_disp = _format_mention_emoji_display(s.get("mention_emoji", DEFAULT_MENTION_EMOJI))
     return (
         "<b>Manager</b>\n"
         "😀 <b>Mention Emoji</b>\n"
         f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
-        f"<b>Current Emoji:</b> {html.escape(cur)}\n\n"
-        "Select a preset emoji below or set any custom emoji:"
+        f"<b>Current Emoji:</b> {html.escape(cur_disp)}\n\n"
+        "Select a preset emoji below, choose <b>🎲 Random Emoji</b> to use random emojis per user, or set any custom emoji:"
     )
 
 
 def generate_maemoji_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
     prefix = "dm:" if is_dm else "set:"
-    cur = CHAT_SETTINGS[chat_id].get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI
+    cur = (CHAT_SETTINGS[chat_id].get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI).strip()
+    is_rand = cur.lower() == RANDOM_EMOJI_MODE
     preset_row = []
     for idx, emo in enumerate(MENTION_EMOJI_PRESETS):
         lbl = f"✓ {emo}" if emo == cur else emo
         preset_row.append(InlineKeyboardButton(text=lbl, callback_data=f"{prefix}ma_emoji:{idx}:{chat_id}"))
+    rand_lbl = "✓ 🎲 Random Emoji" if is_rand else "🎲 Random Emoji"
     return InlineKeyboardMarkup(inline_keyboard=[
         preset_row[:3],
         preset_row[3:],
+        [InlineKeyboardButton(text=rand_lbl, callback_data=f"{prefix}ma_emoji:random:{chat_id}")],
         [InlineKeyboardButton(text="✍️ Custom Emoji", callback_data=f"{prefix}cust:ma_emoji:{chat_id}")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:mentionall:{chat_id}")],
     ])
@@ -5990,7 +6001,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     # Parse parameters based on action type
     if action in (
         "open_here", "close", "toggle_rules_perm",
-        "ma_start", "ma_cancel",
+        "ma_start", "ma_start_now", "ma_cancel",
         "ms_toggle", "ms_confirm", "ms_mode", "ms_next", "ms_reset", "ms_del",
         "exsearchclr", "authdeleg_policy",
     ):
@@ -6163,8 +6174,10 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         await query.answer()
         return
 
-    # 4. Submenu Navigation
+    # 4. Submenu Navigation (also clears any stale DM input prompt)
     if action == "menu":
+        if is_dm:
+            PENDING_CUSTOM_INPUT.pop(user_id, None)
         text, kb = await render_submenu_with_bot(
             bot, subname, chat_title, s, chat_id, is_dm, can_full_setup=can_full_setup
         )
@@ -6360,6 +6373,44 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
             await query.answer("❌ You lack active administrator permissions in this group.", show_alert=True)
             return
+        if is_dm:
+            PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ma_msg")
+            prompt_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⚡ Start Now (Emoji Only)", callback_data=f"dm:ma_start_now:{chat_id}")],
+                [InlineKeyboardButton(text="🔙 Back", callback_data=f"dm:menu:mentionall:{chat_id}")],
+            ])
+            prompt_text = (
+                f"📢 <b>Start Mention All</b>\n\n"
+                f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                f"Send the <b>text, link, multiline message, or HTML</b> you want to include when mentioning members.\n\n"
+                f"<i>Or tap ⚡ Start Now (Emoji Only) below to mention without extra text, or send /cancel to abort.</i>"
+            )
+            try:
+                await query.message.edit_text(prompt_text, reply_markup=prompt_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                await query.message.answer(prompt_text, reply_markup=prompt_kb, parse_mode=ParseMode.HTML)
+            await query.answer("Send text/link or tap Start Now...")
+            return
+
+        started, status_msg = await MENTION_MANAGER.start_operation(
+            chat_id=chat_id,
+            initiator_id=user_id,
+            chat_title=chat_title,
+        )
+        await query.answer(status_msg[:190], show_alert=not started)
+        if started:
+            text, kb = render_submenu("mastatus", chat_title, s, chat_id, is_dm)
+            try:
+                await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        return
+
+    if action == "ma_start_now":
+        PENDING_CUSTOM_INPUT.pop(user_id, None)
+        if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+            await query.answer("❌ You lack active administrator permissions in this group.", show_alert=True)
+            return
         started, status_msg = await MENTION_MANAGER.start_operation(
             chat_id=chat_id,
             initiator_id=user_id,
@@ -6428,12 +6479,17 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         return
 
     if action == "ma_emoji":
-        try:
-            idx = int(key)
-            chosen = MENTION_EMOJI_PRESETS[idx]
-        except (ValueError, IndexError):
-            await query.answer("Invalid emoji preset.")
-            return
+        if (key or "").strip().lower() == RANDOM_EMOJI_MODE:
+            chosen = RANDOM_EMOJI_MODE
+            ack_label = "Random 🎲"
+        else:
+            try:
+                idx = int(key)
+                chosen = MENTION_EMOJI_PRESETS[idx]
+                ack_label = chosen
+            except (ValueError, IndexError):
+                await query.answer("Invalid emoji preset.")
+                return
         s["mention_emoji"] = chosen
         DatabaseService.save_settings_background(chat_id, chat_title, s)
         text, kb = render_submenu("maemoji", chat_title, s, chat_id, is_dm)
@@ -6441,7 +6497,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
-        await query.answer(f"Mention Emoji set to {chosen}")
+        await query.answer(f"Mention Emoji set to {ack_label}")
         return
 
     if action == "ms_toggle":
@@ -8057,7 +8113,7 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                 f"📢 <b>Confirm Mention-All With Message</b>\n\n"
                 f"👥 <b>Target Group:</b> <code>{html.escape(chat_title)}</code>\n"
                 f"🔗 <b>Link Preview:</b> {preview_status}\n"
-                f"😀 <b>Mention Emoji:</b> {html.escape(s.get('mention_emoji', DEFAULT_MENTION_EMOJI))}\n\n"
+                f"😀 <b>Mention Emoji:</b> {html.escape(_format_mention_emoji_display(s.get('mention_emoji', DEFAULT_MENTION_EMOJI)))}\n\n"
                 f"📝 <b>Announcement Preview:</b>\n"
                 f"────────────────────────\n"
                 f"{html.escape(custom_text)}\n"

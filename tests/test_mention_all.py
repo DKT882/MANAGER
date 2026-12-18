@@ -11,6 +11,8 @@ import bot
 from database.models import ChatSettingsModel, MentionScheduleModel
 from mention_all import (
     DEFAULT_MENTION_EMOJI,
+    RANDOM_EMOJI_MODE,
+    RANDOM_MENTION_EMOJI_POOL,
     MTProtoBotClient,
     MentionAllManager,
     MentionMemberTarget,
@@ -177,8 +179,27 @@ class TestMentionFormattingAndParsing(unittest.TestCase):
         self.assertIsNone(parse_mention_schedule_duration(""))
 
         self.assertEqual(validate_mention_emoji("🔥"), "🔥")
+        self.assertEqual(validate_mention_emoji("random"), RANDOM_EMOJI_MODE)
+        self.assertEqual(validate_mention_emoji("RANDOM"), RANDOM_EMOJI_MODE)
         self.assertIsNone(validate_mention_emoji("/all"))
         self.assertIsNone(validate_mention_emoji("hello world"))
+
+        # Random emoji mode produces varied pool emojis with exact per-emoji UTF-16 entity offsets
+        members = [MentionMemberTarget(user_id=2000 + i, access_hash=6000 + i) for i in range(10)]
+        r_text, r_entities = build_batch_message(
+            announcement_text="Heads up\nhttps://t.me/testchan",
+            announcement_entities=[],
+            members=members,
+            mention_emoji=RANDOM_EMOJI_MODE,
+        )
+        r_mentions = [e for e in r_entities if isinstance(e, tl_types.InputMessageEntityMentionName)]
+        self.assertEqual(len(r_mentions), 10)
+        u16_bytes = r_text.encode("utf-16-le")
+        for idx, ent in enumerate(r_mentions):
+            sliced = u16_bytes[ent.offset * 2 : (ent.offset + ent.length) * 2].decode("utf-16-le")
+            self.assertIn(sliced, RANDOM_MENTION_EMOJI_POOL)
+            self.assertEqual(ent.length, utf16_len(sliced))
+            self.assertEqual(ent.user_id.user_id, 2000 + idx)
 
     def test_db_model_roundtrip_and_secret_redaction(self):
         m = ChatSettingsModel(
@@ -627,6 +648,85 @@ class TestMentionAllEngineAndScheduler(unittest.IsolatedAsyncioTestCase):
             mgr._states[-1009000 - idx] = bot.MENTION_MANAGER.get_state(self.chat_a) or st
         pruned = mgr.prune_idle_states(max_entries=2)
         self.assertGreaterEqual(pruned, 3)
+
+    async def test_dm_random_emoji_option_and_start_mention_all_input(self):
+        chat_id = self.chat_a
+        admin_id = 1111
+        bot.CHAT_SETTINGS[chat_id] = bot.DEFAULT_CHAT_CONFIG.copy()
+        bot.PENDING_CUSTOM_INPUT.clear()
+        bot.PENDING_MENTION_CONFIRM.clear()
+
+        fake_mt = FakeMTProtoClient({chat_id: [make_tl_user(100 + i, first_name=f"M{i}") for i in range(4)]})
+        mgr = MentionAllManager(
+            mtproto=fake_mt,
+            settings_provider=lambda cid: bot.CHAT_SETTINGS[cid],
+            aiogram_bot_provider=lambda: self.aiogram_bot,
+            batch_interval_sec=0.01,
+        )
+
+        # 1. DM Mention Emoji menu offers Random Emoji preset and activates 'random' mode
+        me_txt, me_kb = bot.render_submenu("maemoji", "Test Chat", bot.CHAT_SETTINGS[chat_id], chat_id, True)
+        me_cbs = [b.callback_data for row in me_kb.inline_keyboard for b in row]
+        self.assertIn(f"dm:ma_emoji:random:{chat_id}", me_cbs)
+
+        q_rand = MagicMock()
+        q_rand.data = f"dm:ma_emoji:random:{chat_id}"
+        q_rand.from_user = MagicMock(id=admin_id)
+        q_rand.message = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), message_id=20, sender_chat=None)
+        q_rand.message.edit_text = AsyncMock()
+        q_rand.answer = AsyncMock()
+
+        with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=True)), \
+             patch.object(bot, "check_admin_rights", new=AsyncMock(return_value=True)):
+            await bot.handle_settings_callback(q_rand, self.aiogram_bot)
+            self.assertEqual(bot.CHAT_SETTINGS[chat_id]["mention_emoji"], RANDOM_EMOJI_MODE)
+
+            # 2. Clicking 'Start Mention All' in DM prompts for text/link/content input & sets PENDING_CUSTOM_INPUT
+            q_start = MagicMock()
+            q_start.data = f"dm:ma_start:{chat_id}"
+            q_start.from_user = MagicMock(id=admin_id)
+            q_start.message = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), message_id=21, sender_chat=None)
+            q_start.message.edit_text = AsyncMock()
+            q_start.message.answer = AsyncMock()
+            q_start.answer = AsyncMock()
+            await bot.handle_settings_callback(q_start, self.aiogram_bot)
+            self.assertEqual(bot.PENDING_CUSTOM_INPUT.get(admin_id), (chat_id, "ma_msg"))
+            prompt_kb = q_start.message.edit_text.await_args.kwargs["reply_markup"]
+            prompt_cbs = [b.callback_data for row in prompt_kb.inline_keyboard for b in row]
+            self.assertIn(f"dm:ma_start_now:{chat_id}", prompt_cbs)
+
+            # 3. Sending text + link in DM produces confirmation card, and confirming sends text + random emoji mentions
+            dm_msg = MagicMock()
+            dm_msg.chat = MagicMock(type=ChatType.PRIVATE, id=admin_id)
+            dm_msg.from_user = MagicMock(id=admin_id, full_name="Admin")
+            dm_msg.text = "Important update!\nhttps://t.me/examplegroup"
+            dm_msg.caption = None
+            dm_msg.entities = []
+            dm_msg.answer = AsyncMock()
+            await bot.handle_dm_custom_text(dm_msg, self.aiogram_bot)
+
+            confirm_kb = dm_msg.answer.await_args.kwargs["reply_markup"]
+            confirm_cb = confirm_kb.inline_keyboard[0][0].callback_data
+            self.assertTrue(confirm_cb.startswith("dm:ma_confirm:"))
+
+            q_conf = MagicMock()
+            q_conf.data = confirm_cb
+            q_conf.from_user = MagicMock(id=admin_id)
+            q_conf.message = MagicMock(chat=MagicMock(type=ChatType.PRIVATE), message_id=22, sender_chat=None)
+            q_conf.message.edit_text = AsyncMock()
+            q_conf.answer = AsyncMock()
+            with patch.object(bot, "MENTION_MANAGER", mgr):
+                await bot.handle_settings_callback(q_conf, self.aiogram_bot)
+                await mgr.get_state(chat_id).task
+
+            sent = fake_mt.sent_messages[-1]
+            self.assertIn("Important update!", sent["message"])
+            self.assertIn("https://t.me/examplegroup", sent["message"])
+            self.assertEqual(len(sent["entities"]), 4)
+            u16 = sent["message"].encode("utf-16-le")
+            for ent in sent["entities"]:
+                ch = u16[ent.offset * 2 : (ent.offset + ent.length) * 2].decode("utf-16-le")
+                self.assertIn(ch, RANDOM_MENTION_EMOJI_POOL)
 
 
 if __name__ == "__main__":

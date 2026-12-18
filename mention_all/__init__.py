@@ -7,6 +7,8 @@ incremental emoji-mention batch execution, and persistent UTC scheduling.
 from .mtproto_client import MTProtoBotClient, redact_secrets
 from .engine import (
     DEFAULT_MENTION_EMOJI,
+    RANDOM_EMOJI_MODE,
+    RANDOM_MENTION_EMOJI_POOL,
     MentionAllManager,
     MentionMemberTarget,
     MentionOperationState,
@@ -28,6 +30,8 @@ __all__ = [
     "MTProtoBotClient",
     "redact_secrets",
     "DEFAULT_MENTION_EMOJI",
+    "RANDOM_EMOJI_MODE",
+    "RANDOM_MENTION_EMOJI_POOL",
     "MentionAllManager",
     "MentionMemberTarget",
     "MentionOperationState",
