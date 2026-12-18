@@ -15,6 +15,10 @@ services:
     envVars:
       - key: BOT_TOKEN
         sync: false # Set securely in Render dashboard
+      - key: API_ID
+        sync: false # Telegram API ID from my.telegram.org (Required for MTProto Mention-All)
+      - key: API_HASH
+        sync: false # Telegram API Hash from my.telegram.org (Required for MTProto Mention-All)
       - key: MONGO_URI
         sync: false # Set MongoDB Atlas connection string
       - key: MONGO_DB_NAME

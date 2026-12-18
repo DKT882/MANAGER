@@ -135,6 +135,17 @@ class MongoDBManager:
                 name="idx_accepted_members_last_accepted"
             )
 
+            # 6. Mention-All Schedules: Persistent automated group schedules
+            await cls._db.mention_schedules.create_index(
+                [("chat_id", pymongo.ASCENDING)],
+                unique=True,
+                name="idx_mention_schedules_chat_id_unique"
+            )
+            await cls._db.mention_schedules.create_index(
+                [("enabled", pymongo.ASCENDING), ("next_run_at", pymongo.ASCENDING)],
+                name="idx_mention_schedules_enabled_next"
+            )
+
             print("[DATABASE] Production database indexes successfully provisioned.")
         except Exception as e:
             print(f"[DATABASE] Index creation notice: {e}")

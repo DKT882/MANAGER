@@ -6,6 +6,8 @@ __pycache__/
 # Environment variables & secrets
 .env
 *.local.env
+*.session*
+.sessions/
 
 # Virtual environments
 venv/

@@ -18,6 +18,7 @@ from .models import (
     ChatSettingsModel,
     LinkRestrictionSettings,
     MediaRestrictionSettings,
+    MentionScheduleModel,
     ModerationAuditLogModel,
     ReportRecordModel,
     UserWarningsModel,
@@ -39,4 +40,5 @@ __all__ = [
     "ModerationAuditLogModel",
     "ReportRecordModel",
     "AcceptedMemberModel",
+    "MentionScheduleModel",
 ]

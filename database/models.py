@@ -175,6 +175,15 @@ class ChatSettingsModel(BaseModel):
         default_factory=dict,
         description="Per-admin custom permission profiles keyed by stringified user_id"
     )
+    # Mention-All Settings
+    mention_all_enabled: bool = Field(default=True, description="Master/emergency toggle for Mention-All in this chat")
+    mention_emoji: str = Field(default="👊", description="Emoji used for clickable batch mentions")
+    mention_link_preview: bool = Field(default=True, description="Enable native Telegram webpage preview in Mention-All announcements")
+    mention_cooldown_sec: int = Field(default=30, ge=0, le=86400, description="Per-group cooldown seconds between manual Mention-All runs")
+    mention_notify_dm: bool = Field(default=True, description="Send private DM reports to triggering admin on Mention-All status/limitations")
+    mention_notify_errors_only: bool = Field(default=False, description="Only send DM notification on errors or partial access")
+    mention_allow_optout: bool = Field(default=True, description="Allow group members to opt out via /optout")
+    mention_optout_ids: List[int] = Field(default_factory=list, description="User IDs in this group who opted out of Mention-All")
 
     # Future-Proofing Extensibility Bags
     feature_flags: Dict[str, bool] = Field(
@@ -244,6 +253,14 @@ class ChatSettingsModel(BaseModel):
                 for k, v in (getattr(self, "admin_custom_perms", None) or {}).items()
                 if str(k).lstrip("-").isdigit()
             },
+            "mention_all_enabled": getattr(self, "mention_all_enabled", True),
+            "mention_emoji": (getattr(self, "mention_emoji", "👊") or "👊"),
+            "mention_link_preview": getattr(self, "mention_link_preview", True),
+            "mention_cooldown_sec": int(getattr(self, "mention_cooldown_sec", 30)),
+            "mention_notify_dm": getattr(self, "mention_notify_dm", True),
+            "mention_notify_errors_only": getattr(self, "mention_notify_errors_only", False),
+            "mention_allow_optout": getattr(self, "mention_allow_optout", True),
+            "mention_optout_ids": [int(x) for x in (getattr(self, "mention_optout_ids", None) or []) if str(x).lstrip("-").isdigit()],
         })
         return data
 
@@ -338,6 +355,14 @@ class ChatSettingsModel(BaseModel):
             msg_length_action=mem_dict.get("msg_length_action", "delete"),
             default_promote_perms=normalize_promote_perms_dict(mem_dict.get("default_promote_perms")),
             admin_custom_perms=clean_admin_custom,
+            mention_all_enabled=bool(mem_dict.get("mention_all_enabled", True)),
+            mention_emoji=str(mem_dict.get("mention_emoji", "👊") or "👊"),
+            mention_link_preview=bool(mem_dict.get("mention_link_preview", True)),
+            mention_cooldown_sec=max(0, min(86400, int(mem_dict.get("mention_cooldown_sec", 30)))),
+            mention_notify_dm=bool(mem_dict.get("mention_notify_dm", True)),
+            mention_notify_errors_only=bool(mem_dict.get("mention_notify_errors_only", False)),
+            mention_allow_optout=bool(mem_dict.get("mention_allow_optout", True)),
+            mention_optout_ids=[int(x) for x in mem_dict.get("mention_optout_ids", []) if str(x).lstrip("-").isdigit()],
             custom_attributes=custom_attrs,
         )
 
@@ -429,6 +454,27 @@ class AcceptedMemberModel(BaseModel):
     accept_count: int = Field(default=1, description="Number of times accepted across groups")
     bio: Optional[str] = Field(default=None, description="User bio at time of join request")
     status: str = Field(default="active", description="Member status: active, unsubscribed, blocked")
+
+
+class MentionScheduleModel(BaseModel):
+    """
+    Persistent per-group automated Mention-All schedule.
+    Collection: mention_schedules (Unique index on chat_id).
+    All timestamps stored strictly in UTC.
+    """
+    model_config = ConfigDict(extra="allow")
+
+    chat_id: int = Field(..., description="Unique target Telegram group/supergroup ID")
+    enabled: bool = Field(default=False, description="Whether automated scheduling is active")
+    mode: str = Field(default="recurring", description="Schedule mode: 'once' or 'recurring'")
+    interval_seconds: int = Field(default=3600, ge=60, le=31536000, description="Interval in seconds")
+    announcement_text: str = Field(default="", description="Optional announcement text/links/HTML")
+    next_run_at: Optional[datetime] = Field(default=None, description="Next scheduled execution UTC timestamp")
+    last_run_at: Optional[datetime] = Field(default=None, description="Most recent execution UTC timestamp")
+    mention_emoji: str = Field(default="👊", description="Mention emoji configured for schedule")
+    link_preview: bool = Field(default=True, description="Native Telegram link preview setting")
+    creator_id: int = Field(default=0, description="Authorized administrator user ID who created/updated schedule")
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 # ==============================================================================

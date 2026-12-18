@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional, Tuple
 from .connection import MongoDBManager, get_db
 from .models import (
     ChatSettingsModel,
+    MentionScheduleModel,
     ModerationAuditLogModel,
     ReportRecordModel,
     WarnIncident,
@@ -550,3 +551,84 @@ class DatabaseService:
         except Exception as e:
             print(f"[DATABASE ERROR] Failed to count accepted members: {e}")
             return 0
+
+    # --------------------------------------------------------------------------
+    # 7. Mention-All Persistent Scheduling DAL
+    # --------------------------------------------------------------------------
+    @staticmethod
+    async def load_mention_schedules() -> Dict[int, Dict[str, Any]]:
+        """Loads all persistent Mention-All schedules from MongoDB."""
+        db = get_db()
+        if db is None:
+            return {}
+
+        schedules: Dict[int, Dict[str, Any]] = {}
+        try:
+            cursor = db.mention_schedules.find({}, {"_id": 0})
+            async for doc in cursor:
+                cid = doc.get("chat_id")
+                if cid:
+                    try:
+                        model = MentionScheduleModel.model_validate(doc)
+                        dumped = model.model_dump()
+                        schedules[int(cid)] = dumped
+                    except Exception as parse_err:
+                        print(f"[DATABASE] Skipping invalid mention schedule for {cid}: {parse_err}")
+            print(f"[DATABASE] Loaded {len(schedules)} persistent Mention-All schedules.")
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to load mention schedules: {e}")
+        return schedules
+
+    @classmethod
+    def save_mention_schedule_background(cls, schedule_dict: Dict[str, Any]) -> None:
+        """Schedules non-blocking persistence of a Mention-All schedule."""
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.save_mention_schedule(schedule_dict))
+
+    @staticmethod
+    async def save_mention_schedule(schedule_dict: Dict[str, Any]) -> bool:
+        """Persists a single Mention-All schedule document to MongoDB."""
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            model = MentionScheduleModel.model_validate(schedule_dict)
+            model.updated_at = datetime.now(timezone.utc)
+            payload = model.model_dump(mode="json")
+            # Preserve native BSON datetimes for indexed queries while remaining JSON-safe
+            if model.next_run_at is not None:
+                payload["next_run_at"] = model.next_run_at
+            if model.last_run_at is not None:
+                payload["last_run_at"] = model.last_run_at
+            payload["updated_at"] = model.updated_at
+
+            await db.mention_schedules.update_one(
+                {"chat_id": model.chat_id},
+                {"$set": payload},
+                upsert=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to save mention schedule: {e}")
+            return False
+
+    @classmethod
+    def delete_mention_schedule_background(cls, chat_id: int) -> None:
+        """Schedules non-blocking deletion of a group's Mention-All schedule."""
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.delete_mention_schedule(chat_id))
+
+    @staticmethod
+    async def delete_mention_schedule(chat_id: int) -> bool:
+        """Deletes a group's Mention-All schedule from MongoDB."""
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            await db.mention_schedules.delete_one({"chat_id": chat_id})
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to delete mention schedule for {chat_id}: {e}")
+            return False

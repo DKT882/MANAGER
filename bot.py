@@ -26,7 +26,7 @@ except Exception:
     pass
 os.environ["PYTHONUNBUFFERED"] = "1"
 from collections import defaultdict, deque
-from datetime import datetime, timezone, date
+from datetime import datetime, timedelta, timezone, date
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 # ==============================================================================
@@ -68,6 +68,18 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.methods import TelegramMethod
 from aiogram.methods.base import TelegramType
 from database import DatabaseService, MongoDBManager
+from mention_all import (
+    DEFAULT_MENTION_EMOJI,
+    MentionAllManager,
+    MentionScheduler,
+    extract_trigger_and_announcement,
+    format_display_timestamp,
+    format_schedule_interval,
+    parse_html_for_telethon,
+    parse_mention_schedule_duration,
+    validate_mention_emoji,
+)
+from mention_all.mtproto_client import MTProtoBotClient
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -213,7 +225,18 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
         "is_anonymous": False,
     },
     "admin_custom_perms": {},  # str(user_id) -> {"name": str, "username": Optional[str], "perms": {...}, "updated_at": float}
+    # Mention-All Settings (MTProto)
+    "mention_all_enabled": True,
+    "mention_emoji": DEFAULT_MENTION_EMOJI,
+    "mention_link_preview": True,
+    "mention_cooldown_sec": 30,
+    "mention_notify_dm": True,
+    "mention_notify_errors_only": False,
+    "mention_allow_optout": True,
+    "mention_optout_ids": [],
 }
+
+MENTION_EMOJI_PRESETS: Tuple[str, ...] = ("👊", "🔔", "📢", "🔥", "⚡", "👋")
 
 # Canonical order & short callback codes for Telegram administrator promote permissions
 # (key, short_code, display_label, default_enabled)
@@ -275,6 +298,8 @@ ADMIN_CACHE_TTL = 60.0  # seconds
 PENDING_CUSTOM_WARN: Dict[int, int] = {}
 # PENDING_CUSTOM_INPUT: admin_user_id -> (chat_id, setting_type) for direct text updates in PM
 PENDING_CUSTOM_INPUT: Dict[int, Tuple[int, str]] = {}
+# PENDING_MENTION_CONFIRM: token -> draft payload for DM Mention With Message confirmation
+PENDING_MENTION_CONFIRM: Dict[str, Dict[str, Any]] = {}
 
 # LAST_DM_SETTINGS_MSG: admin_user_id -> message_id of active settings menu in private DM
 # Used to auto-delete previous settings cards so private chats stay completely clean
@@ -812,6 +837,64 @@ async def apply_admin_permissions(
             except Exception:
                 pass
         raise
+
+
+# ==============================================================================
+# MTPROTO MENTION-ALL ENGINE & PERSISTENT SCHEDULER INITIALIZATION
+# ==============================================================================
+MTPROTO_CLIENT = MTProtoBotClient()
+
+
+async def _mention_title_resolver(chat_id: int) -> str:
+    if chat_id in CHAT_TITLES and CHAT_TITLES[chat_id]:
+        return CHAT_TITLES[chat_id]
+    if GLOBAL_BOT is not None:
+        return await get_cached_chat_title(GLOBAL_BOT, chat_id)
+    return "Group"
+
+
+async def _validate_mention_schedule_perms(chat_id: int) -> bool:
+    """Revalidates bot membership/send permission and schedule creator admin rights before execution."""
+    bot_inst = GLOBAL_BOT
+    if bot_inst is None:
+        return False
+    try:
+        bot_member = await bot_inst.get_chat_member(chat_id=chat_id, user_id=bot_inst.id)
+        if isinstance(bot_member, ChatMemberOwner):
+            pass
+        elif isinstance(bot_member, ChatMemberAdministrator):
+            pass
+        else:
+            status = getattr(bot_member, "status", None)
+            can_send = getattr(bot_member, "can_send_messages", True)
+            if status in ("left", "kicked") or can_send is False:
+                return False
+    except Exception:
+        return False
+
+    sched = MENTION_SCHEDULER.get_schedule(chat_id)
+    creator_id = int(sched.get("creator_id", 0) or 0)
+    if creator_id > 0:
+        try:
+            if not await check_admin_rights(bot_inst, chat_id, creator_id):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+MENTION_MANAGER = MentionAllManager(
+    mtproto=MTPROTO_CLIENT,
+    settings_provider=lambda cid: CHAT_SETTINGS[cid],
+    aiogram_bot_provider=lambda: GLOBAL_BOT,
+    title_resolver=_mention_title_resolver,
+)
+MENTION_SCHEDULER = MentionScheduler(
+    mention_manager=MENTION_MANAGER,
+    settings_provider=lambda cid: CHAT_SETTINGS[cid],
+    permission_validator=_validate_mention_schedule_perms,
+    title_resolver=_mention_title_resolver,
+)
 
 
 _UNIT_MULTIPLIERS: Dict[str, Tuple[int, str]] = {
@@ -1700,6 +1783,137 @@ async def handle_chat_member_updated(event: types.ChatMemberUpdated, bot: Bot) -
 
         # Send private DM welcome if enabled (always attempts direct delivery)
         await dispatch_private_welcome_dm(bot, chat_id, user, chat_title, settings)
+
+
+# ==============================================================================
+# ADVANCED MTPROTO MENTION-ALL COMMANDS (/all, @all, /cancel, /optout, /optin)
+# ==============================================================================
+
+async def _execute_group_mention_trigger(message: Message, bot: Bot, trigger_kind: str) -> None:
+    """Shared handler for /all and @all in groups/supergroups."""
+    raw_text = message.text or message.caption or ""
+    entities = message.entities if message.text else message.caption_entities
+    bot_uname = BOT_IDENTITY.get("username")
+
+    matched, ann_text, ann_entities = extract_trigger_and_announcement(
+        raw_text=raw_text,
+        entities=entities,
+        trigger_kind=trigger_kind,
+        bot_username=bot_uname,
+    )
+    if not matched:
+        return
+
+    chat_id = message.chat.id
+    if message.chat and message.chat.title:
+        CHAT_TITLES[chat_id] = message.chat.title
+
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+
+    if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+        await send_ephemeral(message, "⚠️ Only authorized group administrators can use Mention-All.", delay=5)
+        return
+
+    # Capture original replied message & topic thread BEFORE deleting the trigger command
+    reply_to_msg_id: Optional[int] = None
+    topic_thread_id: Optional[int] = getattr(message, "message_thread_id", None)
+    if message.reply_to_message:
+        if not getattr(message.reply_to_message, "forum_topic_created", None):
+            reply_to_msg_id = message.reply_to_message.message_id
+
+    await wipe_trigger(message)
+
+    chat_title = CHAT_TITLES.get(chat_id) or await get_cached_chat_title(bot, chat_id)
+    started, status_msg = await MENTION_MANAGER.start_operation(
+        chat_id=chat_id,
+        initiator_id=user_id,
+        announcement_text=ann_text,
+        announcement_entities=ann_entities,
+        reply_to_msg_id=reply_to_msg_id,
+        topic_thread_id=topic_thread_id if getattr(message, "is_topic_message", False) else None,
+        chat_title=chat_title,
+    )
+    if not started:
+        await send_ephemeral(message, status_msg, delay=6)
+
+
+@router.message(Command("all"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_cmd_mention_all(message: Message, bot: Bot) -> None:
+    """Starts Mention-All operation via /all or /all@BotUsername."""
+    await _execute_group_mention_trigger(message, bot, trigger_kind="slash")
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    F.text.regexp(r"(?i)^\s*@all(?:@[A-Za-z0-9_]+)?(?:\s|$)")
+)
+async def handle_at_mention_all_text(message: Message, bot: Bot) -> None:
+    """Starts Mention-All operation via @all text trigger."""
+    await _execute_group_mention_trigger(message, bot, trigger_kind="at")
+
+
+@router.message(
+    F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
+    F.caption.regexp(r"(?i)^\s*@all(?:@[A-Za-z0-9_]+)?(?:\s|$)")
+)
+async def handle_at_mention_all_caption(message: Message, bot: Bot) -> None:
+    """Starts Mention-All operation via @all caption trigger."""
+    await _execute_group_mention_trigger(message, bot, trigger_kind="at")
+
+
+@router.message(Command("cancel"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_group_cancel_mention(message: Message, bot: Bot) -> None:
+    """Immediately cancels any active Mention-All operation in the current group."""
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+
+    if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+        await send_ephemeral(message, "⚠️ Only authorized group administrators can cancel Mention-All.", delay=5)
+        return
+
+    await wipe_trigger(message)
+    _, msg_text = await MENTION_MANAGER.cancel_operation(chat_id)
+    await send_ephemeral(message, msg_text, delay=5)
+
+
+@router.message(Command("optout", "mentionoff"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_mention_optout(message: Message, bot: Bot) -> None:
+    """Allows any group member to opt out of Mention-All alerts in this group."""
+    await wipe_trigger(message)
+    user = message.from_user
+    if not user or user.is_bot:
+        return
+    chat_id = message.chat.id
+    s = CHAT_SETTINGS[chat_id]
+    if not s.get("mention_allow_optout", True):
+        await send_ephemeral(message, "ℹ️ Member opt-outs are currently disabled by group administrators.", delay=5)
+        return
+
+    optouts = {int(x) for x in s.get("mention_optout_ids", []) if str(x).lstrip("-").isdigit()}
+    optouts.add(user.id)
+    s["mention_optout_ids"] = list(optouts)
+    chat_title = CHAT_TITLES.get(chat_id) or await get_cached_chat_title(bot, chat_id)
+    DatabaseService.save_settings_background(chat_id, chat_title, s)
+    await send_ephemeral(message, f"🔕 <b>{html.escape(user.first_name)}</b> opted out of Mention-All alerts.", delay=5)
+
+
+@router.message(Command("optin", "mentionon"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_mention_optin(message: Message, bot: Bot) -> None:
+    """Allows any group member to opt back into Mention-All alerts in this group."""
+    await wipe_trigger(message)
+    user = message.from_user
+    if not user or user.is_bot:
+        return
+    chat_id = message.chat.id
+    s = CHAT_SETTINGS[chat_id]
+    optouts = {int(x) for x in s.get("mention_optout_ids", []) if str(x).lstrip("-").isdigit()}
+    optouts.discard(user.id)
+    s["mention_optout_ids"] = list(optouts)
+    chat_title = CHAT_TITLES.get(chat_id) or await get_cached_chat_title(bot, chat_id)
+    DatabaseService.save_settings_background(chat_id, chat_title, s)
+    await send_ephemeral(message, f"🔔 <b>{html.escape(user.first_name)}</b> opted back into Mention-All alerts.", delay=5)
 
 
 # ==============================================================================
@@ -2776,7 +2990,10 @@ def generate_settings_page2_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
         # Row 10
         [InlineKeyboardButton(text="📢 Channels management 🆕", callback_data=f"{prefix}menu:channels:{chat_id}")],
         # Row 11
-        [InlineKeyboardButton(text="👑 Promote Powers", callback_data=f"{prefix}menu:promotepowers:{chat_id}")],
+        [
+            InlineKeyboardButton(text="📢 Mention All", callback_data=f"{prefix}menu:mentionall:{chat_id}"),
+            InlineKeyboardButton(text="👑 Promote Powers", callback_data=f"{prefix}menu:promotepowers:{chat_id}"),
+        ],
         # Row 12
         [
             InlineKeyboardButton(text="🖋 Permissions", callback_data=f"{prefix}menu:permissions:{chat_id}"),
@@ -3817,6 +4034,261 @@ def generate_logchannel_keyboard(chat_id: int, is_dm: bool = False) -> InlineKey
     ])
 
 
+# ==============================================================================
+# MENTION-ALL SETTINGS UI (HUB, EMOJI, NOTIFICATIONS, STATUS & SCHEDULER)
+# ==============================================================================
+
+def format_mentionall_text(chat_title: str, s: Dict[str, Any], chat_id: int = 0) -> str:
+    enabled = s.get("mention_all_enabled", True)
+    status_str = "🟢 ACTIVE" if enabled else "🔴 DISABLED (Emergency Off)"
+    emoji = s.get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI
+    preview_str = "🟢 Enabled" if s.get("mention_link_preview", True) else "⚪ Disabled"
+    cd = int(s.get("mention_cooldown_sec", 30))
+    optouts_cnt = len(s.get("mention_optout_ids", []))
+    sched = MENTION_SCHEDULER.get_schedule(chat_id) if chat_id else {}
+    sched_str = (
+        f"🟢 {sched.get('mode', 'recurring').title()} ({format_schedule_interval(int(sched.get('interval_seconds', 3600)))})"
+        if sched.get("enabled")
+        else "⚪ Off"
+    )
+    op_state = MENTION_MANAGER.get_state(chat_id) if chat_id else None
+    op_str = op_state.status.upper() if op_state else "IDLE"
+
+    return (
+        "<b>Manager</b>\n"
+        "📢 <b>Mention All</b>\n"
+        f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+        f"• <b>Status:</b> {status_str} | <b>Op:</b> <code>{op_str}</code>\n"
+        f"• <b>Mention Emoji:</b> {html.escape(emoji)}\n"
+        f"• <b>Link Preview:</b> {preview_str}\n"
+        f"• <b>Cooldown:</b> <code>{cd}s</code> | <b>Opt-Outs:</b> <code>{optouts_cnt}</code>\n"
+        f"• <b>Auto Schedule:</b> {sched_str}\n\n"
+        "<i>All actions below target this selected group cleanly using MTProto clickable emoji mentions (10/batch).</i>"
+    )
+
+
+def generate_mentionall_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    lp_badge = "🟢" if s.get("mention_link_preview", True) else "⚪"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📢 Start Mention All", callback_data=f"{prefix}ma_start:{chat_id}"),
+            InlineKeyboardButton(text="📝 Mention With Message", callback_data=f"{prefix}cust:ma_msg:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🛑 Cancel Mentioning", callback_data=f"{prefix}ma_cancel:{chat_id}"),
+            InlineKeyboardButton(text="⏰ Auto Mention Schedule", callback_data=f"{prefix}menu:mentionsched:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="😀 Mention Emoji", callback_data=f"{prefix}menu:maemoji:{chat_id}"),
+            InlineKeyboardButton(text=f"🔗 Link Preview {lp_badge}", callback_data=f"{prefix}toggle:mention_link_preview:{chat_id}:mentionall"),
+        ],
+        [
+            InlineKeyboardButton(text="🔔 Notification Preferences", callback_data=f"{prefix}menu:manotify:{chat_id}"),
+            InlineKeyboardButton(text="📊 Operation Status", callback_data=f"{prefix}menu:mastatus:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:2:{chat_id}"),
+        ],
+    ])
+
+
+def format_maemoji_text(chat_title: str, s: Dict[str, Any]) -> str:
+    cur = s.get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI
+    return (
+        "<b>Manager</b>\n"
+        "😀 <b>Mention Emoji</b>\n"
+        f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+        f"<b>Current Emoji:</b> {html.escape(cur)}\n\n"
+        "Select a preset emoji below or set any custom emoji:"
+    )
+
+
+def generate_maemoji_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    cur = CHAT_SETTINGS[chat_id].get("mention_emoji", DEFAULT_MENTION_EMOJI) or DEFAULT_MENTION_EMOJI
+    preset_row = []
+    for idx, emo in enumerate(MENTION_EMOJI_PRESETS):
+        lbl = f"✓ {emo}" if emo == cur else emo
+        preset_row.append(InlineKeyboardButton(text=lbl, callback_data=f"{prefix}ma_emoji:{idx}:{chat_id}"))
+    return InlineKeyboardMarkup(inline_keyboard=[
+        preset_row[:3],
+        preset_row[3:],
+        [InlineKeyboardButton(text="✍️ Custom Emoji", callback_data=f"{prefix}cust:ma_emoji:{chat_id}")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:mentionall:{chat_id}")],
+    ])
+
+
+def format_manotify_text(chat_title: str, s: Dict[str, Any]) -> str:
+    dm_rep = "🟢 ON" if s.get("mention_notify_dm", True) else "⚪ OFF"
+    err_only = "🟢 ON" if s.get("mention_notify_errors_only", False) else "⚪ OFF"
+    opt_allow = "🟢 ON" if s.get("mention_allow_optout", True) else "⚪ OFF"
+    eng_on = "🟢 ACTIVE" if s.get("mention_all_enabled", True) else "🔴 DISABLED"
+    cd = int(s.get("mention_cooldown_sec", 30))
+    opt_cnt = len(s.get("mention_optout_ids", []))
+    return (
+        "<b>Manager</b>\n"
+        "🔔 <b>Notification &amp; Safety Preferences</b>\n"
+        f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+        f"• <b>Mention-All Engine (Emergency):</b> {eng_on}\n"
+        f"• <b>Private DM Completion Reports:</b> {dm_rep}\n"
+        f"• <b>DM Errors / Partial Access Only:</b> {err_only}\n"
+        f"• <b>Per-Group Manual Cooldown:</b> <code>{cd}s</code>\n"
+        f"• <b>Allow Member Opt-Outs (/optout):</b> {opt_allow} (<code>{opt_cnt}</code> opted out)"
+    )
+
+
+def generate_manotify_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    eng_lbl = "🟢 Engine: ACTIVE" if s.get("mention_all_enabled", True) else "🔴 Engine: EMERGENCY OFF"
+    dm_lbl = "🟢 DM Reports: ON" if s.get("mention_notify_dm", True) else "⚪ DM Reports: OFF"
+    err_lbl = "🟢 Errors/Partial Only: ON" if s.get("mention_notify_errors_only", False) else "⚪ Errors/Partial Only: OFF"
+    opt_lbl = "🟢 Member Opt-Outs: ON" if s.get("mention_allow_optout", True) else "⚪ Member Opt-Outs: OFF"
+    cd = int(s.get("mention_cooldown_sec", 30))
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=eng_lbl, callback_data=f"{prefix}toggle:mention_all_enabled:{chat_id}:manotify")],
+        [InlineKeyboardButton(text=dm_lbl, callback_data=f"{prefix}toggle:mention_notify_dm:{chat_id}:manotify")],
+        [InlineKeyboardButton(text=err_lbl, callback_data=f"{prefix}toggle:mention_notify_errors_only:{chat_id}:manotify")],
+        [InlineKeyboardButton(text=f"⏱️ Cooldown: {cd}s", callback_data=f"{prefix}cycle:mention_cooldown_sec:{chat_id}:manotify")],
+        [InlineKeyboardButton(text=opt_lbl, callback_data=f"{prefix}toggle:mention_allow_optout:{chat_id}:manotify")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:mentionall:{chat_id}")],
+    ])
+
+
+def format_mastatus_text(chat_title: str, s: Dict[str, Any], chat_id: int) -> str:
+    st = MENTION_MANAGER.get_state(chat_id)
+    sched = MENTION_SCHEDULER.get_schedule(chat_id)
+    next_exec = (
+        format_display_timestamp(sched.get("next_run_at"))
+        if sched.get("enabled")
+        else "Not scheduled"
+    )
+    if st is None:
+        return (
+            "<b>Manager</b>\n"
+            "📊 <b>Mention-All Operation Status</b>\n\n"
+            f"• <b>Selected Group:</b> <code>{html.escape(chat_title)}</code>\n"
+            f"• <b>Operation Status:</b> <code>IDLE</code>\n"
+            f"• <b>Eligible Members:</b> <code>0</code>\n"
+            f"• <b>Members Mentioned:</b> <code>0</code>\n"
+            f"• <b>Remaining Members:</b> <code>0</code>\n"
+            f"• <b>Completed Batches:</b> <code>0</code>\n"
+            f"• <b>Next Scheduled Run:</b> <code>{html.escape(next_exec)}</code>"
+        )
+
+    rem_str = str(st.remaining_estimate) if st.remaining_estimate is not None else "Calculating..."
+    extra = ""
+    if st.partial_access and st.partial_reason:
+        extra += f"\n⚠️ <b>Access Note:</b> {html.escape(st.partial_reason)}"
+    if st.error_message:
+        extra += f"\n❌ <b>Last Error:</b> <code>{html.escape(st.error_message[:200])}</code>"
+
+    return (
+        "<b>Manager</b>\n"
+        "📊 <b>Mention-All Operation Status</b>\n\n"
+        f"• <b>Selected Group:</b> <code>{html.escape(chat_title)}</code>\n"
+        f"• <b>Operation Status:</b> <code>{st.status.upper()}</code>\n"
+        f"• <b>Eligible Members:</b> <code>{st.eligible_count}</code>\n"
+        f"• <b>Members Mentioned:</b> <code>{st.mentioned_count}</code>\n"
+        f"• <b>Remaining Members:</b> <code>{rem_str}</code>\n"
+        f"• <b>Completed Batches:</b> <code>{st.batches_completed}</code>\n"
+        f"• <b>Next Scheduled Run:</b> <code>{html.escape(next_exec)}</code>"
+        f"{extra}"
+    )
+
+
+def generate_mastatus_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    rows = [[InlineKeyboardButton(text="🔄 Refresh Status", callback_data=f"{prefix}menu:mastatus:{chat_id}")]]
+    if MENTION_MANAGER.is_running(chat_id):
+        rows.append([InlineKeyboardButton(text="🛑 Cancel Mentioning", callback_data=f"{prefix}ma_cancel:{chat_id}")])
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:mentionall:{chat_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_mentionsched_text(chat_title: str, s: Dict[str, Any], chat_id: int) -> str:
+    sched = MENTION_SCHEDULER.get_schedule(chat_id)
+    enabled = bool(sched.get("enabled"))
+    mode = sched.get("mode", "recurring")
+    mode_lbl = "🔁 Recurring" if mode == "recurring" else "⏱️ One-Time"
+    interval_sec = int(sched.get("interval_seconds", 3600))
+    interval_lbl = format_schedule_interval(interval_sec)
+    ann = (sched.get("announcement_text") or "").strip()
+    ann_preview = html.escape(ann[:180]) + ("..." if len(ann) > 180 else "") if ann else "<i>None (Emoji-only mention)</i>"
+    next_str = format_display_timestamp(sched.get("next_run_at")) if enabled else "Disabled"
+    last_str = format_display_timestamp(sched.get("last_run_at")) if sched.get("last_run_at") else "Never"
+
+    return (
+        "<b>Manager</b>\n"
+        "⏰ <b>Auto Mention Schedule</b>\n"
+        f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+        f"• <b>Schedule Status:</b> {'🟢 ENABLED' if enabled else '⚪ DISABLED'}\n"
+        f"• <b>Mode:</b> {mode_lbl}\n"
+        f"• <b>Duration / Interval:</b> <code>{interval_lbl}</code>\n"
+        f"• <b>Next Execution:</b> <code>{html.escape(next_str)}</code>\n"
+        f"• <b>Last Execution:</b> <code>{html.escape(last_str)}</code>\n"
+        f"• <b>Announcement:</b> {ann_preview}"
+    )
+
+
+def generate_mentionsched_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    sched = MENTION_SCHEDULER.get_schedule(chat_id)
+    enabled = bool(sched.get("enabled"))
+    mode = sched.get("mode", "recurring")
+    cur_sec = int(sched.get("interval_seconds", 3600))
+    has_ann = bool((sched.get("announcement_text") or "").strip())
+
+    enable_btn_txt = "🔴 Disable Auto Mention" if enabled else "🟢 Enable Auto Mention"
+    mode_btn_txt = "🔁 Mode: Recurring" if mode == "recurring" else "⏱️ Mode: One-Time"
+    ann_btn_txt = "✏️ Edit Announcement Message" if has_ann else "📝 Set Announcement Message"
+
+    def dur_btn(lbl: str, sec: int) -> InlineKeyboardButton:
+        mark = "✓ " if cur_sec == sec else ""
+        return InlineKeyboardButton(text=f"{mark}{lbl}", callback_data=f"{prefix}ms_dur:{sec}:{chat_id}")
+
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=enable_btn_txt, callback_data=f"{prefix}ms_toggle:{chat_id}")],
+        [
+            dur_btn("1 Hour", 3600),
+            dur_btn("2 Hours", 7200),
+            dur_btn("5 Hours", 18000),
+            dur_btn("10 Hours", 36000),
+        ],
+        [
+            InlineKeyboardButton(text="⏱️ Custom Duration", callback_data=f"{prefix}cust:ms_dur:{chat_id}"),
+            InlineKeyboardButton(text=mode_btn_txt, callback_data=f"{prefix}ms_mode:{chat_id}"),
+        ],
+        [InlineKeyboardButton(text=ann_btn_txt, callback_data=f"{prefix}cust:ms_msg:{chat_id}")],
+        [
+            InlineKeyboardButton(text="🕒 View Next Execution", callback_data=f"{prefix}ms_next:{chat_id}"),
+            InlineKeyboardButton(text="🔄 Reset Timer", callback_data=f"{prefix}ms_reset:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🗑️ Delete Schedule", callback_data=f"{prefix}ms_del:{chat_id}"),
+            InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:mentionall:{chat_id}"),
+        ],
+    ])
+
+
+def format_mentionsched_confirm_text(chat_title: str, sched: Dict[str, Any], next_dt: datetime) -> str:
+    ann = (sched.get("announcement_text") or "").strip()
+    ann_preview = html.escape(ann[:300]) + ("..." if len(ann) > 300 else "") if ann else "<i>None (Emoji-only mention)</i>"
+    interval_lbl = format_schedule_interval(int(sched.get("interval_seconds", 3600)))
+    next_str = format_display_timestamp(next_dt)
+    return (
+        "⚠️ <b>Confirm Recurring Auto Mention Schedule</b>\n\n"
+        f"👥 <b>Selected Group:</b> <code>{html.escape(chat_title)}</code>\n"
+        f"🔁 <b>Mode:</b> <code>Recurring</code>\n"
+        f"⏱️ <b>Interval:</b> <code>{interval_lbl}</code>\n"
+        f"🕒 <b>First / Next Execution:</b> <code>{html.escape(next_str)}</code>\n\n"
+        f"📝 <b>Announcement Content:</b>\n{ann_preview}\n\n"
+        "<i>Confirm to activate this recurring schedule (you can disable it anytime).</i>"
+    )
+
+
 def generate_warn_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
     prefix = "dm:" if is_dm else "set:"
     s = CHAT_SETTINGS[chat_id]
@@ -4389,6 +4861,46 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                         f"<i>Send /cancel to abort.</i>"
                     )
                     return
+                if subname_param == "ma_msg":
+                    await send_or_replace_dm_settings(
+                        bot,
+                        user_id,
+                        f"📝 <b>Mention With Message</b>\n\n"
+                        f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                        f"Send your announcement text, links, multiline content, or HTML formatting now.\n"
+                        f"<i>Send /cancel to abort.</i>"
+                    )
+                    return
+                if subname_param == "ma_emoji":
+                    await send_or_replace_dm_settings(
+                        bot,
+                        user_id,
+                        f"😀 <b>Configure Custom Mention Emoji</b>\n\n"
+                        f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                        f"Send the emoji you want to use for clickable mentions (default: <code>{DEFAULT_MENTION_EMOJI}</code>).\n"
+                        f"<i>Send /cancel to abort.</i>"
+                    )
+                    return
+                if subname_param == "ms_dur":
+                    await send_or_replace_dm_settings(
+                        bot,
+                        user_id,
+                        f"⏱️ <b>Custom Auto-Mention Schedule Duration</b>\n\n"
+                        f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                        f"Send duration such as <code>30m</code>, <code>90m</code>, <code>3h</code>, <code>6h 30m</code>, or <code>1d</code>.\n"
+                        f"<i>Minimum: <code>1m</code> | Maximum: <code>365d</code> | Send /cancel to abort.</i>"
+                    )
+                    return
+                if subname_param == "ms_msg":
+                    await send_or_replace_dm_settings(
+                        bot,
+                        user_id,
+                        f"📝 <b>Scheduled Announcement Message</b>\n\n"
+                        f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                        f"Send the announcement text/links for scheduled runs, or send <code>clear</code> for emoji-only mentions.\n"
+                        f"<i>Send /cancel to abort.</i>"
+                    )
+                    return
                 if subname_param in ("msglength", "message_length", "length"):
                     await send_or_replace_dm_settings(
                         bot,
@@ -4733,6 +5245,9 @@ async def handle_dm_help_callback(query: CallbackQuery) -> None:
         "• <code>/dkick</code> - Delete replied message + Remove user\n"
         "• <code>/promote</code> - Elevate to admin with configured default/custom powers\n"
         "• <code>/demote</code> - Strip all administrator rights\n"
+        "• <code>/all</code> or <code>@all</code> - Mention eligible group members cleanly in batches of 10\n"
+        "• <code>/cancel</code> - Immediately stop an active Mention-All operation\n"
+        "• <code>/optout</code> / <code>/optin</code> - Opt out or back in for Mention-All alerts\n"
         "• <code>/warn [reason]</code> - Issue warning increment with automated ceiling\n"
         "• <code>/resetwarn</code> - Clear user warning counter\n"
         "• <code>/report [reason]</code> - (Reply only) Publicly flag message for review\n"
@@ -4830,6 +5345,16 @@ def render_submenu(subname: str, chat_title: str, s: Dict[str, Any], chat_id: in
         return format_admperm_text(chat_title, s), generate_admperm_keyboard(chat_id, is_dm=is_dm)
     elif subname == "logchannel":
         return format_logchannel_text(chat_title, s), generate_logchannel_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "mentionall":
+        return format_mentionall_text(chat_title, s, chat_id=chat_id), generate_mentionall_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "mentionsched":
+        return format_mentionsched_text(chat_title, s, chat_id=chat_id), generate_mentionsched_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "maemoji":
+        return format_maemoji_text(chat_title, s), generate_maemoji_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "manotify":
+        return format_manotify_text(chat_title, s), generate_manotify_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "mastatus":
+        return format_mastatus_text(chat_title, s, chat_id=chat_id), generate_mastatus_keyboard(chat_id, is_dm=is_dm)
     else:
         return format_settings_hub_text(chat_title), generate_settings_page1_keyboard(chat_id, is_dm=is_dm)
 
@@ -4888,19 +5413,38 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     subname = None
     chat_id = 0
     target_uid = 0
+    token_param = ""
 
     # Parse parameters based on action type
-    if action in ("open_here", "close", "toggle_rules_perm"):
+    if action in (
+        "open_here", "close", "toggle_rules_perm",
+        "ma_start", "ma_cancel",
+        "ms_toggle", "ms_confirm", "ms_mode", "ms_next", "ms_reset", "ms_del",
+    ):
         try:
             chat_id = int(parts[2])
         except ValueError:
             await query.answer()
             return
+    elif action in ("ma_confirm", "ma_discard"):
+        token_param = parts[2]
+        draft = PENDING_MENTION_CONFIRM.get(token_param)
+        if not draft:
+            await query.answer("⏳ Confirmation expired. Please compose your message again.", show_alert=True)
+            return
+        chat_id = int(draft["chat_id"])
     elif action in ("page", "menu", "cust", "dp_preset"):
         subname = parts[2]
         try:
             chat_id = int(parts[3])
         except ValueError:
+            await query.answer()
+            return
+    elif action in ("ma_emoji", "ms_dur"):
+        key = parts[2]
+        try:
+            chat_id = int(parts[3])
+        except (ValueError, IndexError):
             await query.answer()
             return
     elif action == "dp":
@@ -5220,6 +5764,218 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         await query.answer("Custom profile removed. Will use Default Promote Powers.")
         return
 
+    # 4D. Mention-All Direct Actions, Confirmations & Auto-Scheduler Controls
+    if action == "ma_start":
+        if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+            await query.answer("❌ You lack active administrator permissions in this group.", show_alert=True)
+            return
+        started, status_msg = await MENTION_MANAGER.start_operation(
+            chat_id=chat_id,
+            initiator_id=user_id,
+            chat_title=chat_title,
+        )
+        await query.answer(status_msg[:190], show_alert=not started)
+        if started:
+            text, kb = render_submenu("mastatus", chat_title, s, chat_id, is_dm)
+            try:
+                await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        return
+
+    if action == "ma_cancel":
+        if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+            await query.answer("❌ You lack active administrator permissions in this group.", show_alert=True)
+            return
+        cancelled, cancel_msg = await MENTION_MANAGER.cancel_operation(chat_id)
+        plain_note = re.sub(r"<[^>]+>", "", cancel_msg)
+        await query.answer(plain_note[:190], show_alert=True)
+        text, kb = render_submenu("mentionall", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        return
+
+    if action == "ma_confirm":
+        draft = PENDING_MENTION_CONFIRM.pop(token_param, None)
+        if not draft or draft.get("admin_id") != user_id:
+            await query.answer("❌ Confirmation session expired or unauthorized.", show_alert=True)
+            return
+        if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+            await query.answer("❌ You lack active administrator permissions in this group.", show_alert=True)
+            return
+        ann_text, ann_entities = parse_html_for_telethon(draft.get("raw_text", ""))
+        started, status_msg = await MENTION_MANAGER.start_operation(
+            chat_id=chat_id,
+            initiator_id=user_id,
+            announcement_text=ann_text,
+            announcement_entities=ann_entities,
+            chat_title=chat_title,
+        )
+        await query.answer(status_msg[:190], show_alert=not started)
+        if started:
+            text, kb = render_submenu("mastatus", chat_title, s, chat_id, is_dm)
+            try:
+                await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+        return
+
+    if action == "ma_discard":
+        PENDING_MENTION_CONFIRM.pop(token_param, None)
+        text, kb = render_submenu("mentionall", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Cancelled.")
+        return
+
+    if action == "ma_emoji":
+        try:
+            idx = int(key)
+            chosen = MENTION_EMOJI_PRESETS[idx]
+        except (ValueError, IndexError):
+            await query.answer("Invalid emoji preset.")
+            return
+        s["mention_emoji"] = chosen
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = render_submenu("maemoji", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Mention Emoji set to {chosen}")
+        return
+
+    if action == "ms_toggle":
+        sched = MENTION_SCHEDULER.get_schedule(chat_id)
+        if sched.get("enabled"):
+            await MENTION_SCHEDULER.upsert_schedule(chat_id, creator_id=user_id, enabled=False)
+            text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+            try:
+                await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            await query.answer("Auto Mention Schedule disabled.")
+            return
+
+        # Requirement: Before enabling a recurring schedule, display confirmation card
+        if sched.get("mode", "recurring") == "recurring":
+            next_dt = datetime.now(timezone.utc) + timedelta(seconds=int(sched.get("interval_seconds", 3600)))
+            confirm_text = format_mentionsched_confirm_text(chat_title, sched, next_dt)
+            prefix = "dm:" if is_dm else "set:"
+            confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ Confirm & Enable Recurring", callback_data=f"{prefix}ms_confirm:{chat_id}"),
+                    InlineKeyboardButton(text="❌ Cancel", callback_data=f"{prefix}menu:mentionsched:{chat_id}"),
+                ]
+            ])
+            try:
+                await query.message.edit_text(confirm_text, reply_markup=confirm_kb, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
+            await query.answer("Please confirm recurring schedule.")
+            return
+
+        # One-time schedule enables directly
+        await MENTION_SCHEDULER.upsert_schedule(chat_id, creator_id=user_id, enabled=True, reset_timer=True)
+        text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("One-Time Auto Mention enabled!")
+        return
+
+    if action == "ms_confirm":
+        if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+            await query.answer("❌ Only active group administrators can enable recurring schedules.", show_alert=True)
+            return
+        await MENTION_SCHEDULER.upsert_schedule(chat_id, creator_id=user_id, enabled=True, reset_timer=True)
+        text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("🔁 Recurring Auto Mention enabled!")
+        return
+
+    if action == "ms_dur":
+        try:
+            sec_val = int(key)
+        except ValueError:
+            await query.answer("Invalid duration.")
+            return
+        sched = MENTION_SCHEDULER.get_schedule(chat_id)
+        await MENTION_SCHEDULER.upsert_schedule(
+            chat_id,
+            creator_id=user_id,
+            interval_seconds=sec_val,
+            reset_timer=bool(sched.get("enabled")),
+        )
+        text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Schedule interval set to {format_schedule_interval(sec_val)}")
+        return
+
+    if action == "ms_mode":
+        sched = MENTION_SCHEDULER.get_schedule(chat_id)
+        new_mode = "once" if sched.get("mode", "recurring") == "recurring" else "recurring"
+        # Disable if switching into recurring while active so recurring confirmation is respected
+        disable_on_switch = bool(sched.get("enabled") and new_mode == "recurring")
+        await MENTION_SCHEDULER.upsert_schedule(
+            chat_id,
+            creator_id=user_id,
+            mode=new_mode,
+            enabled=False if disable_on_switch else None,
+        )
+        text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Mode: {'One-Time' if new_mode == 'once' else 'Recurring'}")
+        return
+
+    if action == "ms_next":
+        sched = MENTION_SCHEDULER.get_schedule(chat_id)
+        if sched.get("enabled") and sched.get("next_run_at"):
+            nxt_str = format_display_timestamp(sched["next_run_at"])
+            await query.answer(f"🕒 Next Run: {nxt_str}", show_alert=True)
+        else:
+            await query.answer("ℹ️ Auto Mention Schedule is currently disabled.", show_alert=True)
+        return
+
+    if action == "ms_reset":
+        sched = MENTION_SCHEDULER.get_schedule(chat_id)
+        await MENTION_SCHEDULER.upsert_schedule(
+            chat_id,
+            creator_id=user_id,
+            reset_timer=True,
+        )
+        text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("🔄 Schedule timer reset!" if sched.get("enabled") else "Timer reset (enable schedule to start).")
+        return
+
+    if action == "ms_del":
+        await MENTION_SCHEDULER.delete_schedule(chat_id)
+        text, kb = render_submenu("mentionsched", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("🗑️ Schedule deleted.")
+        return
+
     # 5. Generic Boolean Toggle
     if action == "toggle":
         s[key] = not s.get(key, False)
@@ -5284,6 +6040,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             "max_message_length": [0, 100, 250, 500, 750, 1000, 1500, 2000, 3000, 4000],
             "msg_length_action": ["delete", "warn"],
             "banned_words_action": ["delete", "warn"],
+            "mention_cooldown_sec": [0, 15, 30, 60, 300, 600],
         }
         options = cycles.get(key, ["delete", "warn"])
         cur = s.get(key, options[0])
@@ -5329,12 +6086,52 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             if subname == "admadd":
                 await query.message.answer(
                     f"👤 <b>Add Specific Admin Permissions</b>\n\n"
-                    f"<b>Group:</b> <code>{html.escape(title)}</code>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send the target user's <b>User ID</b> (e.g. <code>123456789</code>), <b>@username</b>, or <b>forward a message</b> from them.\n\n"
                     f"<i>Send /cancel to abort.</i>",
                     parse_mode=ParseMode.HTML
                 )
                 await query.answer("Send target User ID or @username in PM...")
+                return
+            if subname == "ma_msg":
+                await query.message.answer(
+                    f"📝 <b>Mention With Message</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send your announcement text, links, multiline content, or HTML formatting now.\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                await query.answer("Send announcement in PM...")
+                return
+            if subname == "ma_emoji":
+                await query.message.answer(
+                    f"😀 <b>Configure Custom Mention Emoji</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send the emoji you want to use for clickable mentions (default: <code>{DEFAULT_MENTION_EMOJI}</code>).\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                await query.answer("Send emoji in PM...")
+                return
+            if subname == "ms_dur":
+                await query.message.answer(
+                    f"⏱️ <b>Custom Auto-Mention Schedule Duration</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send duration such as <code>30m</code>, <code>90m</code>, <code>3h</code>, <code>6h 30m</code>, or <code>1d</code>.\n"
+                    f"<i>Minimum: <code>1m</code> | Maximum: <code>365d</code> | Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                await query.answer("Send custom duration in PM...")
+                return
+            if subname == "ms_msg":
+                await query.message.answer(
+                    f"📝 <b>Scheduled Announcement Message</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send the announcement text/links for scheduled runs, or send <code>clear</code> for emoji-only mentions.\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML
+                )
+                await query.answer("Send scheduled announcement in PM...")
                 return
             nice_name = subname.replace("_", " ").title()
             await query.message.answer(
@@ -6147,6 +6944,12 @@ async def handle_dm_cancel_input(message: Message) -> None:
         if subname == "admadd":
             back_data = f"dm:menu:admperm:{chat_id}"
             back_label = "👤 Return to Per-Admin Permissions"
+        elif subname in ("ma_msg", "ma_emoji"):
+            back_data = f"dm:menu:mentionall:{chat_id}"
+            back_label = "📢 Return to Mention All"
+        elif subname in ("ms_dur", "ms_msg"):
+            back_data = f"dm:menu:mentionsched:{chat_id}"
+            back_label = "⏰ Return to Auto Mention Schedule"
         else:
             back_data = f"set:menu:{subname}:{chat_id}" if subname != "main" else f"set:page:1:{chat_id}"
             back_label = f"⚙️ Return to {subname.capitalize()} Settings"
@@ -6287,6 +7090,98 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             DatabaseService.save_settings_background(chat_id, chat_title, s)
             text = format_admsel_text(chat_title, s, target_id, target_name=target_name, target_username=target_username)
             kb = generate_admsel_keyboard(chat_id, target_id, s, is_dm=True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Mention-All: Mention With Message (with Confirmation Card)
+        if subname == "ma_msg":
+            if not custom_text:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ma_msg")
+                await message.answer("⚠️ Announcement text cannot be empty. Send your message or /cancel to abort.")
+                return
+            draft_text = message.html_text if getattr(message, "entities", None) else custom_text
+            token = str(uuid.uuid4())[:8]
+            PENDING_MENTION_CONFIRM[token] = {
+                "admin_id": user_id,
+                "chat_id": chat_id,
+                "raw_text": draft_text,
+                "created_at": time.time(),
+            }
+            preview_status = "🟢 Enabled" if s.get("mention_link_preview", True) else "⚪ Disabled"
+            confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🚀 Confirm & Start", callback_data=f"dm:ma_confirm:{token}"),
+                    InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:ma_discard:{token}"),
+                ]
+            ])
+            await message.answer(
+                f"📢 <b>Confirm Mention-All With Message</b>\n\n"
+                f"👥 <b>Target Group:</b> <code>{html.escape(chat_title)}</code>\n"
+                f"🔗 <b>Link Preview:</b> {preview_status}\n"
+                f"😀 <b>Mention Emoji:</b> {html.escape(s.get('mention_emoji', DEFAULT_MENTION_EMOJI))}\n\n"
+                f"📝 <b>Announcement Preview:</b>\n"
+                f"────────────────────────\n"
+                f"{html.escape(custom_text)}\n"
+                f"────────────────────────\n\n"
+                f"<i>Tap Confirm &amp; Start to begin mentioning members in batches of 10.</i>",
+                reply_markup=confirm_kb,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=not bool(s.get("mention_link_preview", True)),
+            )
+            return
+
+        # Mention-All: Custom Emoji
+        if subname == "ma_emoji":
+            valid_emo = validate_mention_emoji(custom_text)
+            if not valid_emo:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ma_emoji")
+                await message.answer(
+                    "❌ <b>Invalid emoji!</b> Please send a single emoji without spaces or links (e.g. <code>👊</code>, <code>🔔</code>, <code>🔥</code>).\n"
+                    "<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            s["mention_emoji"] = valid_emo
+            DatabaseService.save_settings_background(chat_id, chat_title, s)
+            text, kb = render_submenu("maemoji", chat_title, s, chat_id, True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Mention-All: Custom Auto-Schedule Duration
+        if subname == "ms_dur":
+            parsed_sec = parse_mention_schedule_duration(custom_text)
+            if parsed_sec is None:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ms_dur")
+                await message.answer(
+                    "❌ <b>Invalid schedule duration!</b>\n"
+                    "Examples: <code>30m</code>, <code>90m</code>, <code>3h</code>, <code>6h 30m</code>, <code>1d</code>.\n"
+                    "<i>Allowed range: 1 minute (<code>1m</code>) to 365 days (<code>365d</code>). Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            sched = MENTION_SCHEDULER.get_schedule(chat_id)
+            await MENTION_SCHEDULER.upsert_schedule(
+                chat_id,
+                creator_id=user_id,
+                interval_seconds=parsed_sec,
+                reset_timer=bool(sched.get("enabled")),
+            )
+            text, kb = render_submenu("mentionsched", chat_title, s, chat_id, True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Mention-All: Scheduled Announcement Message
+        if subname == "ms_msg":
+            if custom_text.lower() == "clear":
+                new_ann = ""
+            else:
+                new_ann = message.html_text if getattr(message, "entities", None) else custom_text
+            await MENTION_SCHEDULER.upsert_schedule(
+                chat_id,
+                creator_id=user_id,
+                announcement_text=new_ann,
+            )
+            text, kb = render_submenu("mentionsched", chat_title, s, chat_id, True)
             await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
             return
 
@@ -7373,6 +8268,8 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="unban", description="Revoke member ban"),
         BotCommand(command="promote", description="Promote user with configured admin powers"),
         BotCommand(command="demote", description="Strip administrator privileges"),
+        BotCommand(command="all", description="Mention group members with clickable emojis"),
+        BotCommand(command="cancel", description="Stop active Mention-All operation"),
         BotCommand(command="warn", description="Issue warning with auto-enforcement"),
         BotCommand(command="resetwarn", description="Clear user warning counter"),
         BotCommand(command="warns", description="Check user warning status"),
@@ -7659,11 +8556,14 @@ async def resource_optimizer_worker() -> None:
                 for k in list(USERNAME_CACHE.keys())[:1000]:
                     USERNAME_CACHE.pop(k, None)
 
-            # 5B. Clean expired PENDING_BROADCAST sessions (>15 min)
+            # 5B. Clean expired PENDING_BROADCAST & PENDING_MENTION_CONFIRM sessions (>15 min)
             now_ts = time.time()
             stale_bcasts = [k for k, v in list(PENDING_BROADCAST.items()) if now_ts - v.get("created_at", 0) > 900]
             for k in stale_bcasts:
                 PENDING_BROADCAST.pop(k, None)
+            stale_mentions = [k for k, v in list(PENDING_MENTION_CONFIRM.items()) if now_ts - v.get("created_at", 0) > 900]
+            for k in stale_mentions:
+                PENDING_MENTION_CONFIRM.pop(k, None)
 
             # 5C. Bound LAST_DM_SETTINGS_MSG (max 1,000 entries)
             if len(LAST_DM_SETTINGS_MSG) > 1000:
@@ -7706,6 +8606,7 @@ async def resource_optimizer_worker() -> None:
                 PENDING_CUSTOM_WARN.clear()
                 PENDING_CUSTOM_INPUT.clear()
                 PENDING_BROADCAST.clear()
+                PENDING_MENTION_CONFIRM.clear()
                 LAST_DM_SETTINGS_MSG.clear()
                 _LAST_DM_SENT_TS.clear()
                 CHAT_TITLES.clear()
@@ -7719,6 +8620,7 @@ async def resource_optimizer_worker() -> None:
                 PENDING_CUSTOM_WARN.clear()
                 PENDING_CUSTOM_INPUT.clear()
                 PENDING_BROADCAST.clear()
+                PENDING_MENTION_CONFIRM.clear()
                 LAST_DM_SETTINGS_MSG.clear()
                 _LAST_DM_SENT_TS.clear()
                 CHAT_TITLES.clear()
@@ -8511,6 +9413,18 @@ async def main() -> None:
         await DatabaseService.hydrate_warn_cache(WARN_CACHE, WARN_TIMESTAMPS)
         await DatabaseService.hydrate_accepted_members_cache(ACCEPTED_MEMBERS_CACHE)
 
+    # Initialize independent MTProto bot session & restore Mention-All schedules
+    if MTPROTO_CLIENT.is_configured:
+        mt_ok = await MTPROTO_CLIENT.start()
+        if not mt_ok:
+            print(f"[MTPROTO WARNING] Client did not connect on boot: {MTPROTO_CLIENT.last_error}", flush=True)
+    else:
+        print("[MTPROTO INFO] API_ID / API_HASH not set; Mention-All will remain inactive until configured.", flush=True)
+
+    if MongoDBManager.is_connected():
+        await MENTION_SCHEDULER.restore_from_db()
+    MENTION_SCHEDULER.start()
+
     # Register admin-only command catalog with Telegram API
     try:
         await setup_bot_commands(bot)
@@ -8533,6 +9447,9 @@ async def main() -> None:
             handle_signals=True
         )
     finally:
+        await MENTION_MANAGER.shutdown_all()
+        await MENTION_SCHEDULER.stop()
+        await MTPROTO_CLIENT.stop()
         optimizer_task.cancel()
         keepalive_task.cancel()
         if health_runner:
