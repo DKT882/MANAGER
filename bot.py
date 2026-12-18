@@ -3597,8 +3597,8 @@ def generate_adminexempt_keyboard(chat_id: int, is_dm: bool = False) -> InlineKe
     bio_lbl = "🟢 ON" if s.get("allow_admin_bio_links", True) else "⚪ OFF"
     ch_lbl = "🟢 ON" if s.get("allow_admin_connected_channels", True) else "⚪ OFF"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🔗 Allow Admins With Bio Links: {bio_lbl}", callback_data=f"{prefix}toggle:allow_admin_bio_links:{chat_id}:adminexempt")],
-        [InlineKeyboardButton(text=f"📢 Allow Admins With Connected Channels: {ch_lbl}", callback_data=f"{prefix}toggle:allow_admin_connected_channels:{chat_id}:adminexempt")],
+        [InlineKeyboardButton(text=f"🔗 Allow Admins With Bio Links: {bio_lbl}", callback_data=f"{prefix}admex:bio:{chat_id}")],
+        [InlineKeyboardButton(text=f"📢 Allow Admins With Connected Channels: {ch_lbl}", callback_data=f"{prefix}admex:chan:{chat_id}")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:checks:{chat_id}")],
     ])
 
@@ -3710,23 +3710,27 @@ def format_authadmins_text(chat_title: str, s: Dict[str, Any], chat_id: int, pag
     start = page * page_size
     chunk = items[start:start + page_size]
 
-    deleg_policy = "🟢 Enabled" if s.get("admin_delegation_enabled", False) else "🔴 Disabled (Owner/Anon Only)"
+    deleg_policy = (
+        "🟢 Allowed (chosen admins below can also add/remove admins)"
+        if s.get("admin_delegation_enabled", False)
+        else "🔴 Off (only Group Owner & Anonymous Admins can add admins)"
+    )
     lines = []
     for uid, rec in chunk:
         name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
         uname = f" (@{html.escape(rec['username'])})" if rec.get("username") else ""
-        del_lbl = " | 🔑 Delegated" if rec.get("can_delegate") else ""
+        del_lbl = " | 🔑 Can Add Admins" if rec.get("can_delegate") else ""
         lines.append(f"• {name}{uname} [<code>{uid}</code>]{del_lbl}")
 
-    body = "\n".join(lines) if lines else "<i>No explicitly authorized admins added yet.</i>"
+    body = "\n".join(lines) if lines else "<i>No trusted admins added yet.</i>"
     return (
         f"<b>Manager — {html.escape(chat_title)}</b>\n"
         "🔐 <b>Authorized Administrators</b>\n"
-        "Only Group Owner, Verified Anonymous Admins, and Authorized Admins may change MANAGER settings.\n\n"
-        f"• <b>Admin Delegation Policy:</b> {deleg_policy}\n"
-        f"• <b>Authorized Admins:</b> <code>{len(items)}</code> (Page {page + 1}/{total_pages})\n\n"
+        "These trusted admins can change bot settings and exempt members from profile checks.\n\n"
+        f"• <b>Let Trusted Admins Add Other Admins:</b> {deleg_policy}\n"
+        f"• <b>Trusted Admins Added:</b> <code>{len(items)}</code> (Page {page + 1}/{total_pages})\n\n"
         f"{body}\n\n"
-        "<i>Demoted Telegram admins are automatically invalidated and removed.</i>"
+        "<i>Admins demoted in Telegram lose bot settings access automatically.</i>"
     )
 
 
@@ -3744,7 +3748,7 @@ def generate_authadmins_keyboard(chat_id: int, is_dm: bool = False, page: int = 
 
     rows: List[List[InlineKeyboardButton]] = [
         [InlineKeyboardButton(
-            text=f"🤝 Allow Delegated Admins: {'🟢 ON' if deleg_on else '⚪ OFF'}",
+            text=f"🤝 Let Admins Add Other Admins: {'🟢 ON' if deleg_on else '⚪ OFF'}",
             callback_data=f"{prefix}authdeleg_policy:{chat_id}",
         )],
         [InlineKeyboardButton(text="➕ Add Authorized Admin", callback_data=f"{prefix}cust:authadd:{chat_id}")],
@@ -3752,10 +3756,11 @@ def generate_authadmins_keyboard(chat_id: int, is_dm: bool = False, page: int = 
 
     for uid, rec in chunk:
         name = str(rec.get("user_name") or rec.get("full_name") or f"User {uid}")[:16]
-        del_icon = "🔑" if rec.get("can_delegate") else "🔒"
+        can_add = bool(rec.get("can_delegate"))
+        btn_lbl = f"🔑 Can Add Admins: {name}" if can_add else f"🔒 Settings Only: {name}"
         rows.append([
-            InlineKeyboardButton(text=f"{del_icon} Delegate: {name}", callback_data=f"{prefix}authdelg:{chat_id}:{uid}:{page}"),
-            InlineKeyboardButton(text="❌ Revoke", callback_data=f"{prefix}authrem:{chat_id}:{uid}:{page}"),
+            InlineKeyboardButton(text=btn_lbl, callback_data=f"{prefix}authdelg:{chat_id}:{uid}:{page}"),
+            InlineKeyboardButton(text="❌ Remove", callback_data=f"{prefix}authrem:{chat_id}:{uid}:{page}"),
         ])
 
     if total_pages > 1:
@@ -6024,7 +6029,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         except ValueError:
             await query.answer()
             return
-    elif action in ("ma_emoji", "ms_dur", "setbp", "setcp", "extype"):
+    elif action in ("ma_emoji", "ms_dur", "setbp", "setcp", "extype", "admex"):
         key = parts[2]
         try:
             chat_id = int(parts[3])
@@ -6777,9 +6782,22 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         await query.answer()
         return
 
+    if action == "admex":
+        field_key = "allow_admin_bio_links" if key == "bio" else "allow_admin_connected_channels"
+        s[field_key] = not bool(s.get(field_key, True))
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = render_submenu("adminexempt", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        lbl = "Admin Bio Links" if key == "bio" else "Admin Connected Channels"
+        await query.answer(f"{lbl}: {'Allowed (ON)' if s[field_key] else 'Checked (OFF)'}")
+        return
+
     if action == "authdeleg_policy":
         if not await AUTH_SERVICE.can_manage_delegation_policy(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
-            await query.answer("🔒 Only the Group Owner or Verified Anonymous Admins can modify delegation policy.", show_alert=True)
+            await query.answer("🔒 Only the Group Owner or Anonymous Admins can change who may add other admins.", show_alert=True)
             return
         s["admin_delegation_enabled"] = not bool(s.get("admin_delegation_enabled", False))
         DatabaseService.save_settings_background(chat_id, chat_title, s)
@@ -6789,12 +6807,12 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
-        await query.answer(f"Delegation Policy: {'ON' if s['admin_delegation_enabled'] else 'OFF'}")
+        await query.answer(f"Let Admins Add Admins: {'ON' if s['admin_delegation_enabled'] else 'OFF'}")
         return
 
     if action == "authdelg":
         if not await AUTH_SERVICE.can_manage_delegation_policy(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
-            await query.answer("🔒 Only the Group Owner or Verified Anonymous Admins can change per-admin delegation.", show_alert=True)
+            await query.answer("🔒 Only the Group Owner or Anonymous Admins can choose who can add admins.", show_alert=True)
             return
         rec = AUTHORIZED_ADMINS_CACHE.get(chat_id, {}).get(target_uid)
         if rec:
@@ -6807,14 +6825,14 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
-        await query.answer("Updated admin delegation permission.")
+        await query.answer("Updated whether this admin can add other bot admins.")
         return
 
     if action == "authrem":
         if not await AUTH_SERVICE.can_manage_authorized_admins(
             bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm
         ):
-            await query.answer("🔒 You do not have delegation permission to revoke authorized admins.", show_alert=True)
+            await query.answer("🔒 Only the Group Owner, Anonymous Admins, or an admin allowed to add admins can remove admins.", show_alert=True)
             return
         role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, target_uid)
         if role == "owner":
@@ -6868,7 +6886,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             if not await AUTH_SERVICE.can_manage_authorized_admins(
                 bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm
             ):
-                await query.answer("🔒 Only Group Owner or Authorized Admins with delegation permission can add authorized admins.", show_alert=True)
+                await query.answer("🔒 Only the Group Owner, Anonymous Admins, or an admin allowed to add admins can add admins.", show_alert=True)
                 return
         if is_dm:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
@@ -9257,8 +9275,7 @@ async def _resolve_target_details_for_admin_ops(
     if message.reply_to_message and message.reply_to_message.from_user:
         r_u = message.reply_to_message.from_user
         if r_u.id == target_id:
-            target_username = r_u.username
-            target_name = r_u.full_name or target_name
+            return target_id, (r_u.full_name or target_name or f"User {target_id}"), r_u.username
     elif command and command.args:
         tok = command.args.strip().split()[0]
         if tok.startswith("@"):
@@ -9272,6 +9289,42 @@ async def _resolve_target_details_for_admin_ops(
         except Exception:
             pass
     return target_id, (target_name or f"User {target_id}"), target_username
+
+
+_FREE_LINK_TOKENS = frozenset({"link", "links", "bio", "biolink", "biolinks"})
+_FREE_CHANNEL_TOKENS = frozenset({"channel", "channels", "chan"})
+_FREE_BOTH_TOKENS = frozenset({"both", "all"})
+
+
+def _extract_free_scope_and_target_args(raw_args: Optional[str], has_reply: bool) -> Tuple[str, str]:
+    """
+    Fast single-pass parser extracting optional scope ('link', 'channel', 'both')
+    and remaining target arguments for /free and /unfree.
+    Supports both orders when not replying ('/free @user link' or '/free link @user').
+    """
+    if not raw_args:
+        return "both", ""
+    tokens = raw_args.strip().split()
+    if not tokens:
+        return "both", ""
+
+    scope = "both"
+    remaining: List[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if scope == "both":
+            if low in _FREE_LINK_TOKENS:
+                scope = "link"
+                continue
+            if low in _FREE_CHANNEL_TOKENS:
+                scope = "channel"
+                continue
+            if low in _FREE_BOTH_TOKENS:
+                scope = "both"
+                continue
+        remaining.append(tok)
+
+    return scope, " ".join(remaining)
 
 
 @router.message(Command("free", "freebio", "freechannel", "unfree", "unfreebio", "unfreechannel"))
@@ -9292,13 +9345,24 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
         )
         return
 
-    target_id, target_name, target_username = await _resolve_target_details_for_admin_ops(message, command, bot)
     cmd_name = (command.command or "free").lower() if command else "free"
+    has_reply = bool(message.reply_to_message and (message.reply_to_message.from_user or message.reply_to_message.sender_chat))
+    raw_args = command.args if command else None
+    scope_arg, target_args_str = _extract_free_scope_and_target_args(raw_args, has_reply=has_reply)
+
+    target_cmd = (
+        CommandObject(prefix="/", command=cmd_name, args=target_args_str)
+        if command is not None
+        else None
+    )
+    target_id, target_name, target_username = await _resolve_target_details_for_admin_ops(message, target_cmd, bot)
     if not target_id:
         await send_ephemeral(
             message,
             f"⚠️ <b>Usage:</b> Reply to a member's message or specify <code>@username</code> / user ID:\n"
-            f"<code>/{cmd_name} @username</code>",
+            f"• <code>/{cmd_name}</code> (both Bio Links &amp; Channel)\n"
+            f"• <code>/{cmd_name} link</code> (Bio Links only)\n"
+            f"• <code>/{cmd_name} channel</code> (Connected Channel only)",
         )
         return
 
@@ -9307,15 +9371,25 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
     free_channel = bool(cur.get("exempt_connected_channel", cur.get("free_channel", False)))
 
     if cmd_name == "free":
-        free_bio = True
-        free_channel = True
+        if scope_arg == "link":
+            free_bio = True
+        elif scope_arg == "channel":
+            free_channel = True
+        else:
+            free_bio = True
+            free_channel = True
     elif cmd_name == "freebio":
         free_bio = True
     elif cmd_name == "freechannel":
         free_channel = True
     elif cmd_name == "unfree":
-        free_bio = False
-        free_channel = False
+        if scope_arg == "link":
+            free_bio = False
+        elif scope_arg == "channel":
+            free_channel = False
+        else:
+            free_bio = False
+            free_channel = False
     elif cmd_name == "unfreebio":
         free_bio = False
     elif cmd_name == "unfreechannel":
@@ -9447,7 +9521,7 @@ async def handle_addadmin_command(message: Message, command: CommandObject, bot:
     ):
         await send_ephemeral(
             message,
-            "🔒 Only the Group Owner, Verified Anonymous Admins, or Authorized Admins with delegation permission can run <code>/addadmin</code>.",
+            "🔒 Only the Group Owner, Anonymous Admins, or an admin allowed to add admins can run <code>/addadmin</code>.",
         )
         return
 
@@ -9519,7 +9593,7 @@ async def handle_remadmin_command(message: Message, command: CommandObject, bot:
     ):
         await send_ephemeral(
             message,
-            "🔒 Only the Group Owner, Verified Anonymous Admins, or Authorized Admins with delegation permission can run <code>/remadmin</code>.",
+            "🔒 Only the Group Owner, Anonymous Admins, or an admin allowed to add admins can run <code>/remadmin</code>.",
         )
         return
 
@@ -9574,7 +9648,7 @@ async def handle_adminlist_command(message: Message, bot: Bot) -> None:
             AUTH_SERVICE.revoke_authorized_admin_local_and_db(chat_id, uid)
             continue
         name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
-        del_badge = " [Delegation]" if rec.get("can_delegate") else ""
+        del_badge = " [Can Add Admins]" if rec.get("can_delegate") else ""
         valid_lines.append(f"• <a href='tg://user?id={uid}'>{name}</a> (<code>{uid}</code>){del_badge}")
 
     if valid_lines:

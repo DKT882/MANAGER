@@ -328,6 +328,39 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_a, {}))
 
+        # /free link and /free channel (via reply & via @username in either order), plus /unfree link & /unfree channel
+        bot.USERNAME_CACHE["targetuser"] = (3001, "Target")
+        await bot.handle_profile_exemption_commands(
+            _make_group_message(self.chat_a, owner, text="/free link", message_id=46, reply_user=target),
+            SimpleNamespace(command="free", args="link"),
+            self.fake_bot,
+        )
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
+        self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
+
+        await bot.handle_profile_exemption_commands(
+            _make_group_message(self.chat_a, owner, text="/free channel @targetuser", message_id=47),
+            SimpleNamespace(command="free", args="channel @targetuser"),
+            self.fake_bot,
+        )
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
+
+        await bot.handle_profile_exemption_commands(
+            _make_group_message(self.chat_a, owner, text="/unfree link", message_id=48, reply_user=target),
+            SimpleNamespace(command="unfree", args="link"),
+            self.fake_bot,
+        )
+        self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
+
+        await bot.handle_profile_exemption_commands(
+            _make_group_message(self.chat_a, owner, text="/unfree @targetuser channel", message_id=49),
+            SimpleNamespace(command="unfree", args="@targetuser channel"),
+            self.fake_bot,
+        )
+        self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_a, {}))
+
     async def test_admin_exemptions_and_telegram_restriction_handling(self):
         admin_user = _make_user(4001, "RegularAdmin")
         self.fake_bot.get_chat_member = AsyncMock(
@@ -516,11 +549,28 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         owner = _make_user(10, "Owner")
         self.fake_bot.get_chat_member = AsyncMock(return_value=ChatMemberOwner(user=owner, is_anonymous=False))
 
-        # Render all 6 profile check menus
+        # Render all 6 profile check menus and verify EVERY callback_data stays within Telegram's 64-byte limit
         for sub in ("checks", "biopunish", "chanpunish", "adminexempt", "exemptmembers", "authadmins"):
             txt, kb = bot.render_submenu(sub, "Group A", bot.CHAT_SETTINGS[self.chat_a], self.chat_a, is_dm=True)
             self.assertTrue(len(txt) > 10)
             self.assertTrue(len(kb.inline_keyboard) >= 2)
+            for row in kb.inline_keyboard:
+                for btn in row:
+                    if btn.callback_data:
+                        self.assertLessEqual(
+                            len(btn.callback_data.encode("utf-8")),
+                            64,
+                            f"callback_data exceeds Telegram 64-byte limit: {btn.callback_data}",
+                        )
+
+        # Administrator Exemptions menu open & toggle both switches end-to-end
+        q_admex_menu = _make_callback(self.chat_a, 10, f"dm:menu:adminexempt:{self.chat_a}")
+        await bot.handle_settings_callback(q_admex_menu, self.fake_bot)
+        self.assertIn("Administrator Exemptions", q_admex_menu.message.edit_text.await_args.args[0])
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:admex:bio:{self.chat_a}"), self.fake_bot)
+        self.assertFalse(bot.CHAT_SETTINGS[self.chat_a]["allow_admin_bio_links"])
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:admex:chan:{self.chat_a}"), self.fake_bot)
+        self.assertFalse(bot.CHAT_SETTINGS[self.chat_a]["allow_admin_connected_channels"])
 
         # Configure bio punishment + custom duration via DM callbacks and custom text
         await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:setbp:delete_mute:{self.chat_a}"), self.fake_bot)
