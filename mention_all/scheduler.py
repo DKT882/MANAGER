@@ -303,6 +303,8 @@ class MentionScheduler:
                 due_chats = []
 
                 async with self._lock:
+                    # Clear before scanning so any concurrent upsert_schedule() sets wakeup without race loss
+                    self._wakeup_event.clear()
                     for cid, sched in list(self.schedules.items()):
                         if not sched.get("enabled"):
                             continue
@@ -318,8 +320,6 @@ class MentionScheduler:
                 for cid in due_chats:
                     await self._execute_due_schedule(cid)
 
-                self._wakeup_event.clear()
-                # Re-check immediately if another schedule became due while executing
                 if not due_chats:
                     try:
                         await asyncio.wait_for(self._wakeup_event.wait(), timeout=max(0.2, wait_seconds))

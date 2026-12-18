@@ -507,6 +507,22 @@ class MentionAllManager:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def prune_idle_states(self, max_entries: int = 1000) -> int:
+        """Evicts oldest completed/cancelled/failed states when exceeding max_entries."""
+        if len(self._states) <= max_entries:
+            return 0
+        inactive = sorted(
+            ((cid, st.finished_at or 0.0) for cid, st in self._states.items() if not st.is_active),
+            key=lambda x: x[1],
+        )
+        to_remove = len(self._states) - max_entries
+        removed = 0
+        for cid, _ in inactive[:to_remove]:
+            self._states.pop(cid, None)
+            self._last_manual_trigger_ts.pop(cid, None)
+            removed += 1
+        return removed
+
     async def _cancellable_sleep(self, seconds: float) -> None:
         if seconds > 0:
             await asyncio.sleep(seconds)
@@ -527,10 +543,11 @@ class MentionAllManager:
         """
         force_text_url = False
         link_preview = state.link_preview
-        attempt = 0
+        fallback_attempts = 0
+        flood_retries = 0
+        max_flood_retries = 6
 
-        while attempt < 4:
-            attempt += 1
+        while fallback_attempts < 4:
             text, entities = build_batch_message(
                 announcement_text=announcement_text,
                 announcement_entities=announcement_entities,
@@ -548,6 +565,9 @@ class MentionAllManager:
                 )
                 return
             except errors.FloodWaitError as fw:
+                flood_retries += 1
+                if flood_retries > max_flood_retries:
+                    raise RuntimeError(f"Exceeded max FloodWait retries ({max_flood_retries}).") from fw
                 wait_sec = max(int(getattr(fw, "seconds", 5)) + 1, int(self._batch_interval_sec) + 1)
                 prev_status = state.status
                 state.status = "waiting_flood"
@@ -556,6 +576,9 @@ class MentionAllManager:
                 if state.status == "waiting_flood":
                     state.status = prev_status
             except errors.SlowModeWaitError as sm:
+                flood_retries += 1
+                if flood_retries > max_flood_retries:
+                    raise RuntimeError(f"Exceeded max SlowModeWait retries ({max_flood_retries}).") from sm
                 wait_sec = int(getattr(sm, "seconds", 5)) + 1
                 prev_status = state.status
                 state.status = "waiting_flood"
@@ -566,8 +589,10 @@ class MentionAllManager:
                 if strict_reply_target:
                     raise RuntimeError("Original replied message was deleted or became inaccessible.") from reply_err
                 # If topic thread stub became invalid, clear reply_to and retry
+                fallback_attempts += 1
                 reply_to_id = None
             except errors.BadRequestError as bre:
+                fallback_attempts += 1
                 msg_low = str(bre).lower()
                 if strict_reply_target and ("reply" in msg_low or "message_id_invalid" in msg_low or "message not found" in msg_low):
                     raise RuntimeError("Original replied message was deleted or became inaccessible.") from bre
@@ -578,6 +603,8 @@ class MentionAllManager:
                     force_text_url = True
                     continue
                 raise
+
+        raise RuntimeError("Batch delivery failed after maximum fallback attempts.")
 
     async def _notify_admin_dm(self, state: MentionOperationState, summary_html: str, is_error_or_partial: bool) -> None:
         """Dispatches private DM status/limitation report respecting group Notification Preferences."""

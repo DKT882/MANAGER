@@ -184,6 +184,18 @@ class ChatSettingsModel(BaseModel):
     mention_notify_errors_only: bool = Field(default=False, description="Only send DM notification on errors or partial access")
     mention_allow_optout: bool = Field(default=True, description="Allow group members to opt out via /optout")
     mention_optout_ids: List[int] = Field(default_factory=list, description="User IDs in this group who opted out of Mention-All")
+    # Member Profile Checks & Admin Authorization Policy
+    check_bio_links: bool = Field(default=True, description="Bio Links Check ON/OFF")
+    check_connected_channel: bool = Field(default=False, description="Connected Channel Check ON/OFF (disabled by default)")
+    check_avatar: bool = Field(default=False, description="Require Profile Avatar ON/OFF")
+    check_username: bool = Field(default=False, description="Require @Username ON/OFF")
+    bio_links_punishment: str = Field(default="delete_warn", description="Bio Links violation punishment")
+    bio_links_punishment_duration: int = Field(default=86400, ge=0, le=31536000, description="Duration in seconds for timed Bio Links punishment (0=Permanent)")
+    connected_channel_punishment: str = Field(default="delete_warn", description="Connected Channel violation punishment")
+    connected_channel_punishment_duration: int = Field(default=86400, ge=0, le=31536000, description="Duration in seconds for timed Connected Channel punishment (0=Permanent)")
+    allow_admin_bio_links: bool = Field(default=True, description="Allow Telegram admins to have Bio Links")
+    allow_admin_connected_channels: bool = Field(default=True, description="Allow Telegram admins to have Connected Channels")
+    admin_delegation_enabled: bool = Field(default=False, description="Owner-controlled policy: allow delegated authorized admins to manage authorized admins")
 
     # Future-Proofing Extensibility Bags
     feature_flags: Dict[str, bool] = Field(
@@ -261,6 +273,17 @@ class ChatSettingsModel(BaseModel):
             "mention_notify_errors_only": getattr(self, "mention_notify_errors_only", False),
             "mention_allow_optout": getattr(self, "mention_allow_optout", True),
             "mention_optout_ids": [int(x) for x in (getattr(self, "mention_optout_ids", None) or []) if str(x).lstrip("-").isdigit()],
+            "check_bio_links": getattr(self, "check_bio_links", True),
+            "check_connected_channel": getattr(self, "check_connected_channel", False),
+            "check_avatar": getattr(self, "check_avatar", False),
+            "check_username": getattr(self, "check_username", False),
+            "bio_links_punishment": str(getattr(self, "bio_links_punishment", "delete_warn") or "delete_warn"),
+            "bio_links_punishment_duration": max(0, int(getattr(self, "bio_links_punishment_duration", 86400))),
+            "connected_channel_punishment": str(getattr(self, "connected_channel_punishment", "delete_warn") or "delete_warn"),
+            "connected_channel_punishment_duration": max(0, int(getattr(self, "connected_channel_punishment_duration", 86400))),
+            "allow_admin_bio_links": getattr(self, "allow_admin_bio_links", True),
+            "allow_admin_connected_channels": getattr(self, "allow_admin_connected_channels", True),
+            "admin_delegation_enabled": getattr(self, "admin_delegation_enabled", False),
         })
         return data
 
@@ -363,6 +386,17 @@ class ChatSettingsModel(BaseModel):
             mention_notify_errors_only=bool(mem_dict.get("mention_notify_errors_only", False)),
             mention_allow_optout=bool(mem_dict.get("mention_allow_optout", True)),
             mention_optout_ids=[int(x) for x in mem_dict.get("mention_optout_ids", []) if str(x).lstrip("-").isdigit()],
+            check_bio_links=bool(mem_dict.get("check_bio_links", True)),
+            check_connected_channel=bool(mem_dict.get("check_connected_channel", False)),
+            check_avatar=bool(mem_dict.get("check_avatar", False)),
+            check_username=bool(mem_dict.get("check_username", False)),
+            bio_links_punishment=str(mem_dict.get("bio_links_punishment", "delete_warn") or "delete_warn"),
+            bio_links_punishment_duration=max(0, min(31536000, int(mem_dict.get("bio_links_punishment_duration", 86400)))),
+            connected_channel_punishment=str(mem_dict.get("connected_channel_punishment", "delete_warn") or "delete_warn"),
+            connected_channel_punishment_duration=max(0, min(31536000, int(mem_dict.get("connected_channel_punishment_duration", 86400)))),
+            allow_admin_bio_links=bool(mem_dict.get("allow_admin_bio_links", True)),
+            allow_admin_connected_channels=bool(mem_dict.get("allow_admin_connected_channels", True)),
+            admin_delegation_enabled=bool(mem_dict.get("admin_delegation_enabled", False)),
             custom_attributes=custom_attrs,
         )
 
@@ -474,6 +508,41 @@ class MentionScheduleModel(BaseModel):
     mention_emoji: str = Field(default="👊", description="Mention emoji configured for schedule")
     link_preview: bool = Field(default=True, description="Native Telegram link preview setting")
     creator_id: int = Field(default=0, description="Authorized administrator user ID who created/updated schedule")
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ProfileExemptionModel(BaseModel):
+    """
+    Group-specific Member Profile Check Exemption record (/free, /freebio, /freechannel).
+    Unique compound index: (chat_id, user_id).
+    """
+    model_config = ConfigDict(extra="allow")
+
+    chat_id: int = Field(..., description="Group Telegram chat ID")
+    user_id: int = Field(..., description="Exempted member Telegram user ID")
+    exempt_bio_links: bool = Field(default=False, description="Exempt from Bio Links check in this group")
+    exempt_connected_channel: bool = Field(default=False, description="Exempt from Connected Channel check in this group")
+    user_name: str = Field(default="", description="Cached display name for admin UI/lists")
+    username: Optional[str] = Field(default=None, description="Cached username without @")
+    granted_by: Optional[int] = Field(default=None, description="Admin user ID who granted exemption")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class AuthorizedAdminModel(BaseModel):
+    """
+    Group-specific MANAGER Authorized Administrator record (/addadmin, /remadmin).
+    Unique compound index: (chat_id, user_id).
+    """
+    model_config = ConfigDict(extra="allow")
+
+    chat_id: int = Field(..., description="Group Telegram chat ID")
+    user_id: int = Field(..., description="Authorized Telegram administrator user ID")
+    can_delegate: bool = Field(default=False, description="Whether admin can add/remove other authorized admins when delegation is enabled")
+    user_name: str = Field(default="", description="Cached display name")
+    username: Optional[str] = Field(default=None, description="Cached username without @")
+    granted_by: Optional[int] = Field(default=None, description="Owner/Admin user ID who granted authorization")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 

@@ -10,9 +10,11 @@ from datetime import datetime, timezone, date
 from typing import Any, Dict, Optional, Tuple
 from .connection import MongoDBManager, get_db
 from .models import (
+    AuthorizedAdminModel,
     ChatSettingsModel,
     MentionScheduleModel,
     ModerationAuditLogModel,
+    ProfileExemptionModel,
     ReportRecordModel,
     WarnIncident,
     migrate_chat_settings_document,
@@ -631,4 +633,208 @@ class DatabaseService:
             return True
         except Exception as e:
             print(f"[DATABASE ERROR] Failed to delete mention schedule for {chat_id}: {e}")
+            return False
+
+    # --------------------------------------------------------------------------
+    # 8. Group-Specific Profile Exemptions (/free, /freebio, /freechannel)
+    # --------------------------------------------------------------------------
+    @staticmethod
+    async def hydrate_profile_exemptions(cache_dict: Dict[int, Dict[int, Dict[str, Any]]]) -> int:
+        """Loads all per-group profile exemptions from MongoDB into memory cache on startup."""
+        db = get_db()
+        if db is None:
+            return 0
+        count = 0
+        try:
+            cursor = db.profile_exemptions.find({}, {"_id": 0})
+            async for doc in cursor:
+                cid = doc.get("chat_id")
+                uid = doc.get("user_id")
+                if cid and uid:
+                    try:
+                        model = ProfileExemptionModel.model_validate(doc)
+                        if model.exempt_bio_links or model.exempt_connected_channel:
+                            cache_dict.setdefault(int(cid), {})[int(uid)] = model.model_dump()
+                            count += 1
+                    except Exception as parse_err:
+                        print(f"[DATABASE] Invalid profile exemption ({cid}, {uid}): {parse_err}")
+            print(f"[DATABASE] Hydrated {count} group profile exemption record(s).")
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to hydrate profile exemptions: {e}")
+        return count
+
+    @staticmethod
+    async def get_profile_exemption(chat_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        """Fetches a single profile exemption record directly from MongoDB on cache miss."""
+        db = get_db()
+        if db is None:
+            return None
+        try:
+            doc = await db.profile_exemptions.find_one(
+                {"chat_id": int(chat_id), "user_id": int(user_id)},
+                {"_id": 0},
+            )
+            if not doc:
+                return None
+            return ProfileExemptionModel.model_validate(doc).model_dump()
+        except Exception:
+            return None
+
+    @classmethod
+    def upsert_profile_exemption_background(cls, record: Dict[str, Any]) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.upsert_profile_exemption(record))
+
+    @staticmethod
+    async def upsert_profile_exemption(record: Dict[str, Any]) -> bool:
+        """Atomically upserts or deletes a profile exemption record in MongoDB."""
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            model = ProfileExemptionModel.model_validate(record)
+            if not model.exempt_bio_links and not model.exempt_connected_channel:
+                await db.profile_exemptions.delete_one({"chat_id": model.chat_id, "user_id": model.user_id})
+                return True
+            now = datetime.now(timezone.utc)
+            await db.profile_exemptions.update_one(
+                {"chat_id": model.chat_id, "user_id": model.user_id},
+                {
+                    "$set": {
+                        "chat_id": model.chat_id,
+                        "user_id": model.user_id,
+                        "exempt_bio_links": model.exempt_bio_links,
+                        "exempt_connected_channel": model.exempt_connected_channel,
+                        "user_name": model.user_name,
+                        "username": model.username,
+                        "granted_by": model.granted_by,
+                        "updated_at": now,
+                    },
+                    "$setOnInsert": {
+                        "created_at": model.created_at or now,
+                    },
+                },
+                upsert=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to upsert profile exemption: {e}")
+            return False
+
+    @classmethod
+    def delete_profile_exemption_background(cls, chat_id: int, user_id: int) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.delete_profile_exemption(chat_id, user_id))
+
+    @staticmethod
+    async def delete_profile_exemption(chat_id: int, user_id: int) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            await db.profile_exemptions.delete_one({"chat_id": int(chat_id), "user_id": int(user_id)})
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to delete profile exemption ({chat_id}, {user_id}): {e}")
+            return False
+
+    # --------------------------------------------------------------------------
+    # 9. Group-Specific Authorized Administrators (/addadmin, /remadmin)
+    # --------------------------------------------------------------------------
+    @staticmethod
+    async def hydrate_authorized_admins(cache_dict: Dict[int, Dict[int, Dict[str, Any]]]) -> int:
+        """Loads all per-group authorized administrators from MongoDB into memory cache on startup."""
+        db = get_db()
+        if db is None:
+            return 0
+        count = 0
+        try:
+            cursor = db.authorized_admins.find({}, {"_id": 0})
+            async for doc in cursor:
+                cid = doc.get("chat_id")
+                uid = doc.get("user_id")
+                if cid and uid:
+                    try:
+                        model = AuthorizedAdminModel.model_validate(doc)
+                        cache_dict.setdefault(int(cid), {})[int(uid)] = model.model_dump()
+                        count += 1
+                    except Exception as parse_err:
+                        print(f"[DATABASE] Invalid authorized admin ({cid}, {uid}): {parse_err}")
+            print(f"[DATABASE] Hydrated {count} group authorized administrator record(s).")
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to hydrate authorized admins: {e}")
+        return count
+
+    @staticmethod
+    async def get_authorized_admin(chat_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        db = get_db()
+        if db is None:
+            return None
+        try:
+            doc = await db.authorized_admins.find_one(
+                {"chat_id": int(chat_id), "user_id": int(user_id)},
+                {"_id": 0},
+            )
+            if not doc:
+                return None
+            return AuthorizedAdminModel.model_validate(doc).model_dump()
+        except Exception:
+            return None
+
+    @classmethod
+    def upsert_authorized_admin_background(cls, record: Dict[str, Any]) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.upsert_authorized_admin(record))
+
+    @staticmethod
+    async def upsert_authorized_admin(record: Dict[str, Any]) -> bool:
+        """Atomically upserts a group-specific authorized administrator record without duplicates."""
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            model = AuthorizedAdminModel.model_validate(record)
+            now = datetime.now(timezone.utc)
+            await db.authorized_admins.update_one(
+                {"chat_id": model.chat_id, "user_id": model.user_id},
+                {
+                    "$set": {
+                        "chat_id": model.chat_id,
+                        "user_id": model.user_id,
+                        "can_delegate": model.can_delegate,
+                        "user_name": model.user_name,
+                        "username": model.username,
+                        "granted_by": model.granted_by,
+                        "updated_at": now,
+                    },
+                    "$setOnInsert": {
+                        "created_at": model.created_at or now,
+                    },
+                },
+                upsert=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to upsert authorized admin: {e}")
+            return False
+
+    @classmethod
+    def delete_authorized_admin_background(cls, chat_id: int, user_id: int) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.delete_authorized_admin(chat_id, user_id))
+
+    @staticmethod
+    async def delete_authorized_admin(chat_id: int, user_id: int) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            await db.authorized_admins.delete_one({"chat_id": int(chat_id), "user_id": int(user_id)})
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to delete authorized admin ({chat_id}, {user_id}): {e}")
             return False

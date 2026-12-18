@@ -146,6 +146,20 @@ class MongoDBManager:
                 name="idx_mention_schedules_enabled_next"
             )
 
+            # 7. Group-Specific Profile Exemptions (/free, /freebio, /freechannel)
+            await cls._db.profile_exemptions.create_index(
+                [("chat_id", pymongo.ASCENDING), ("user_id", pymongo.ASCENDING)],
+                unique=True,
+                name="idx_profile_exemptions_chat_user_unique"
+            )
+
+            # 8. Group-Specific Authorized Administrators (/addadmin, /remadmin)
+            await cls._db.authorized_admins.create_index(
+                [("chat_id", pymongo.ASCENDING), ("user_id", pymongo.ASCENDING)],
+                unique=True,
+                name="idx_authorized_admins_chat_user_unique"
+            )
+
             print("[DATABASE] Production database indexes successfully provisioned.")
         except Exception as e:
             print(f"[DATABASE] Index creation notice: {e}")

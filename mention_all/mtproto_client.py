@@ -10,7 +10,7 @@ import asyncio
 import logging
 import os
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, Optional, Tuple
 
 from telethon import TelegramClient, errors, functions, types
 from telethon.sessions import MemorySession
@@ -93,10 +93,23 @@ class MTProtoBotClient:
         try:
             base = Path(self._session_dir)
             base.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                try:
+                    os.chmod(base, 0o700)
+                except Exception:
+                    pass
             session_path = base / f"manager_mtproto_{safe_prefix}.session"
             return str(session_path)
         except Exception:
             return MemorySession()
+
+    def _secure_session_file(self, session: Any) -> None:
+        if os.name != "nt" and isinstance(session, str):
+            try:
+                if os.path.exists(session):
+                    os.chmod(session, 0o600)
+            except Exception:
+                pass
 
     async def start(self) -> bool:
         """
@@ -113,27 +126,70 @@ class MTProtoBotClient:
 
             try:
                 loop = asyncio.get_running_loop()
+                session_target: Any = None
                 if self._client is None:
-                    session = self._build_session()
-                    self._client = TelegramClient(
-                        session,
-                        self._api_id,
-                        self._api_hash,
-                        loop=loop,
-                        receive_updates=False,
-                        flood_sleep_threshold=0,
-                        auto_reconnect=True,
-                        entity_cache_limit=2000,
-                        request_retries=3,
-                        connection_retries=3,
-                    )
+                    session_target = self._build_session()
+                    try:
+                        self._client = TelegramClient(
+                            session_target,
+                            self._api_id,
+                            self._api_hash,
+                            loop=loop,
+                            receive_updates=False,
+                            flood_sleep_threshold=0,
+                            auto_reconnect=True,
+                            entity_cache_limit=2000,
+                            request_retries=3,
+                            connection_retries=3,
+                        )
+                    except Exception as sess_err:
+                        if "locked" in str(sess_err).lower() or "sqlite" in str(sess_err).lower():
+                            logger.warning("[MTPROTO] SQLite session unavailable (%s); falling back to MemorySession.", sess_err)
+                            session_target = MemorySession()
+                            self._client = TelegramClient(
+                                session_target,
+                                self._api_id,
+                                self._api_hash,
+                                loop=loop,
+                                receive_updates=False,
+                                flood_sleep_threshold=0,
+                                auto_reconnect=True,
+                                entity_cache_limit=2000,
+                                request_retries=3,
+                                connection_retries=3,
+                            )
+                        else:
+                            raise
 
-                if not self._client.is_connected():
-                    await self._client.connect()
+                try:
+                    if not self._client.is_connected():
+                        await self._client.connect()
+                except Exception as conn_err:
+                    if "locked" in str(conn_err).lower():
+                        logger.warning("[MTPROTO] Session file locked during connect; switching to MemorySession.")
+                        await self._safe_disconnect()
+                        session_target = MemorySession()
+                        self._client = TelegramClient(
+                            session_target,
+                            self._api_id,
+                            self._api_hash,
+                            loop=loop,
+                            receive_updates=False,
+                            flood_sleep_threshold=0,
+                            auto_reconnect=True,
+                            entity_cache_limit=2000,
+                            request_retries=3,
+                            connection_retries=3,
+                        )
+                        await self._client.connect()
+                    else:
+                        raise
 
                 # Bot-only non-interactive authentication (never prompts for phone/OTP/password)
                 if not await self._client.is_user_authorized():
                     await self._client.sign_in(bot_token=self._bot_token)
+
+                self._secure_session_file(session_target)
 
                 me = await self._client.get_me()
                 if not me or not getattr(me, "bot", False):
@@ -279,3 +335,97 @@ class MTProtoBotClient:
             reply_to=reply_to,
             link_preview=link_preview,
         )
+
+    async def resolve_user_input_entity(
+        self,
+        user_id: int,
+        username: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        message_id: Optional[int] = None,
+        aiogram_bot: Any = None,
+    ) -> Any:
+        """
+        Resolves an InputUser for GetFullUserRequest using Telethon's cache,
+        username lookup, or recent group message sender resolution.
+        """
+        if not await self.ensure_connected() or self._client is None:
+            raise RuntimeError(self._last_error or "MTProto client is not connected.")
+
+        from telethon import utils as tl_utils
+
+        # 1. Direct entity cache / session lookup
+        try:
+            ent = await self._client.get_input_entity(user_id)
+            return tl_utils.get_input_user(ent)
+        except Exception:
+            pass
+
+        # 2. Username resolution when available
+        if username:
+            try:
+                clean_u = username.lstrip("@").strip()
+                if clean_u:
+                    ent = await self._client.get_input_entity(f"@{clean_u}")
+                    return tl_utils.get_input_user(ent)
+            except Exception:
+                pass
+
+        # 3. Group message sender resolution (caches sender access_hash on cache miss)
+        if chat_id and message_id:
+            try:
+                chat_ent = await self.resolve_chat_entity(chat_id, aiogram_bot=aiogram_bot)
+                msg_obj = await self._client.get_messages(chat_ent, ids=message_id)
+                sender = getattr(msg_obj, "sender", None)
+                if sender is not None and getattr(sender, "id", None) == user_id:
+                    return tl_utils.get_input_user(sender)
+            except Exception:
+                pass
+
+        ent = await self._client.get_input_entity(user_id)
+        return tl_utils.get_input_user(ent)
+
+    async def get_full_user_profile(
+        self,
+        user_id: int,
+        username: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        message_id: Optional[int] = None,
+        aiogram_bot: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        Retrieves full-user profile metadata (about/bio and personal_channel_id)
+        via Telethon GetFullUserRequest using the existing persistent bot session.
+        """
+        input_user = await self.resolve_user_input_entity(
+            user_id=user_id,
+            username=username,
+            chat_id=chat_id,
+            message_id=message_id,
+            aiogram_bot=aiogram_bot,
+        )
+        res = await self._client(functions.users.GetFullUserRequest(id=input_user))
+        full_user = getattr(res, "full_user", None)
+        if full_user is None:
+            raise RuntimeError("Empty UserFull response from Telegram MTProto.")
+
+        bio_text = getattr(full_user, "about", None)
+        personal_channel_id = getattr(full_user, "personal_channel_id", None)
+        channel_title = None
+        channel_username = None
+
+        if personal_channel_id:
+            for ch in (getattr(res, "chats", None) or []):
+                if getattr(ch, "id", None) == personal_channel_id:
+                    channel_title = getattr(ch, "title", None)
+                    channel_username = getattr(ch, "username", None)
+                    break
+
+        return {
+            "user_id": int(user_id),
+            "bio_available": True,
+            "bio_text": bio_text or "",
+            "channel_available": hasattr(full_user, "personal_channel_id"),
+            "personal_channel_id": int(personal_channel_id) if personal_channel_id else None,
+            "personal_channel_title": channel_title,
+            "personal_channel_username": channel_username,
+        }

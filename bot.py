@@ -72,6 +72,7 @@ from mention_all import (
     DEFAULT_MENTION_EMOJI,
     MentionAllManager,
     MentionScheduler,
+    convert_aiogram_entities_to_telethon,
     extract_trigger_and_announcement,
     format_display_timestamp,
     format_schedule_interval,
@@ -80,6 +81,19 @@ from mention_all import (
     validate_mention_emoji,
 )
 from mention_all.mtproto_client import MTProtoBotClient
+from profile_checks import (
+    PUNISHMENT_CHOICES,
+    PUNISHMENT_LABELS,
+    TIMED_PUNISHMENTS,
+    AuthorizationService,
+    ProfileInspectionService,
+    ProfileSnapshot,
+    extract_bio_links,
+    format_punishment_summary,
+    is_timed_punishment,
+    normalize_punishment_action,
+    resolve_combined_profile_punishment,
+)
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -168,8 +182,16 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "captcha_action": "kick",  # 'kick' or 'ban'
     # Checks (Profile)
     "check_bio_links": True,
+    "check_connected_channel": False,
     "check_avatar": False,
     "check_username": False,
+    "bio_links_punishment": "delete_warn",
+    "bio_links_punishment_duration": 86400,
+    "connected_channel_punishment": "delete_warn",
+    "connected_channel_punishment_duration": 86400,
+    "allow_admin_bio_links": True,
+    "allow_admin_connected_channels": True,
+    "admin_delegation_enabled": False,
     # Admin reporting (@Admin)
     "admin_alert_enabled": True,
     "admin_alert_pm": True,
@@ -293,6 +315,15 @@ DUPLICATE_CACHE: Dict[int, Dict[int, List[Any]]] = defaultdict(dict)
 # Caches Telegram administrator custom rights for 60s to prevent roundtrip API lag
 ADMIN_CACHE: Dict[Tuple[int, int], Tuple[float, set, bool, bool]] = {}
 ADMIN_CACHE_TTL = 60.0  # seconds
+
+# PROFILE_EXEMPTIONS_CACHE: chat_id -> user_id -> {"exempt_bio_links": bool, "exempt_connected_channel": bool, "granted_by": int, ...}
+PROFILE_EXEMPTIONS_CACHE: Dict[int, Dict[int, Dict[str, Any]]] = defaultdict(dict)
+
+# AUTHORIZED_ADMINS_CACHE: chat_id -> user_id -> {"can_delegate": bool, "granted_by": int, "username": str, "full_name": str, ...}
+AUTHORIZED_ADMINS_CACHE: Dict[int, Dict[int, Dict[str, Any]]] = defaultdict(dict)
+
+# _PROCESSED_PROFILE_MSG_IDS: bounded ring buffer of (chat_id, message_id) to guarantee zero duplicate profile punishments
+_PROCESSED_PROFILE_MSG_IDS: deque = deque(maxlen=5000)
 
 # PENDING_CUSTOM_WARN: admin_user_id -> chat_id being configured in private DM
 PENDING_CUSTOM_WARN: Dict[int, int] = {}
@@ -498,11 +529,16 @@ async def check_admin_rights(
     if not chat_id:
         return False
 
-    # 1. Anonymous admin speaking as the group itself
-    if sender_chat_id and sender_chat_id == chat_id:
+    # 1. Anonymous admin speaking strictly on behalf of the group itself
+    if sender_chat_id is not None:
+        if int(sender_chat_id) == int(chat_id):
+            return True
+        # Reject messages sent on behalf of unrelated channels or service chats
+        return False
+    if user_id == 1087968824:  # GroupAnonymousBot without mismatching sender_chat
         return True
-    if user_id in (1087968824, 777000):  # GroupAnonymousBot / Telegram Service
-        return True
+    if user_id == 777000:
+        return False
 
     # 1B. Check if user is an Exempted Admin for this chat (0ms RAM check + DB fallback)
     try:
@@ -610,101 +646,62 @@ async def check_can_setup_bot(
     bot: Bot,
     chat_id: int,
     user_id: int,
-    sender_chat_id: Optional[int] = None
+    sender_chat_id: Optional[int] = None,
+    is_dm: bool = False,
 ) -> bool:
     """
-    Validates whether a user is authorized to configure or setup the bot.
+    Centralized authorization check for MANAGER settings and exemption management.
     Strictly permits ONLY:
-    1. Owner / Creator of the Supergroup (ChatMemberOwner)
-    2. Anonymous Admin (is_anonymous == True or sender_chat_id == chat_id)
-    3. Excepted / Exempted Admin (user_id in chat's excepted_admins list)
-    All other administrators (including admins with full custom rights) are denied.
+    1. Owner / Creator of the group (ChatMemberOwner)
+    2. Verified Anonymous Admin (in-group only, sender_chat_id == chat_id)
+    3. Explicitly Authorized Administrator (/addadmin) who is still a Telegram admin
+    4. Legacy Excepted / Exempted Admin (/addexcept)
     """
     if not chat_id:
         return False
 
-    # Check native Telegram anonymous group admin message
-    if sender_chat_id and sender_chat_id == chat_id:
-        return True
-    if user_id in (1087968824, 777000):
-        return True
-
-    if not user_id:
+    # Reject unrelated channel senders or Telegram service account (777000) immediately
+    if sender_chat_id is not None and int(sender_chat_id) != int(chat_id):
+        return False
+    if user_id == 777000:
         return False
 
-    try:
-        user_id_int = int(user_id)
-    except (ValueError, TypeError):
-        return False
-
-    # 1. Check Excepted / Exempted Admins in in-memory settings (0ms)
-    settings = CHAT_SETTINGS[chat_id]
-    raw_excepted = settings.get("excepted_admins", [])
-    excepted_ids_int = {int(x) for x in raw_excepted if str(x).lstrip('-').isdigit()}
-    if user_id_int in excepted_ids_int:
-        return True
-
-    # 1B. Fallback: Check MongoDB if not yet hydrated in memory
-    if MongoDBManager.is_connected():
+    # Lazy-hydrate authorized_admins & excepted_admins from MongoDB if absent from RAM
+    if user_id and int(user_id) not in (1087968824,) and MongoDBManager.is_connected():
         try:
             db = MongoDBManager.get_database()
             if db is not None:
-                doc = await db.chat_settings.find_one(
-                    {"chat_id": chat_id},
-                    {"reporting.excepted_admin_ids": 1, "chat_title": 1, "_id": 0}
-                )
-                if doc:
-                    db_excepted = doc.get("reporting", {}).get("excepted_admin_ids", [])
-                    db_excepted_ints = {int(x) for x in db_excepted if str(x).lstrip('-').isdigit()}
-                    if user_id_int in db_excepted_ints:
-                        # Rehydrate in-memory settings
-                        cur_set = set(settings.get("excepted_admins", []))
-                        cur_set.update(db_excepted_ints)
-                        settings["excepted_admins"] = list(cur_set)
-                        return True
+                user_id_int = int(user_id)
+                if user_id_int not in AUTHORIZED_ADMINS_CACHE.get(chat_id, {}):
+                    auth_doc = await db.authorized_admins.find_one(
+                        {"chat_id": int(chat_id), "user_id": user_id_int},
+                        {"_id": 0}
+                    )
+                    if auth_doc:
+                        AUTHORIZED_ADMINS_CACHE[int(chat_id)][user_id_int] = auth_doc
+                if user_id_int not in {int(x) for x in CHAT_SETTINGS[chat_id].get("excepted_admins", []) if str(x).lstrip('-').isdigit()}:
+                    doc = await db.chat_settings.find_one(
+                        {"chat_id": int(chat_id)},
+                        {"reporting.excepted_admin_ids": 1, "custom_attributes.excepted_admins": 1, "_id": 0}
+                    )
+                    if doc:
+                        db_excepted = doc.get("reporting", {}).get("excepted_admin_ids", []) or doc.get("custom_attributes", {}).get("excepted_admins", [])
+                        db_excepted_ints = {int(x) for x in db_excepted if str(x).lstrip('-').isdigit()}
+                        if user_id_int in db_excepted_ints:
+                            cur_set = set(CHAT_SETTINGS[chat_id].get("excepted_admins", []))
+                            cur_set.update(db_excepted_ints)
+                            CHAT_SETTINGS[chat_id]["excepted_admins"] = list(cur_set)
         except Exception:
             pass
 
-    # 2. Check local Admin Cache (TTL 60s)
-    now = time.monotonic()
-    cache_key = (chat_id, user_id_int)
-    if cache_key in ADMIN_CACHE:
-        cached_time, perms, is_owner, is_anon = ADMIN_CACHE[cache_key]
-        if now - cached_time < ADMIN_CACHE_TTL:
-            if is_owner or is_anon:
-                return True
-
-    # 3. Fetch Telegram member status
-    try:
-        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id_int)
-        if isinstance(member, ChatMemberOwner):
-            ADMIN_CACHE[cache_key] = (now, set(), True, False)
-            return True
-        elif isinstance(member, ChatMemberAdministrator):
-            is_anon = getattr(member, "is_anonymous", False)
-            perms = {"is_admin"}
-            if is_anon:
-                perms.add("is_anonymous")
-            if member.can_restrict_members:
-                perms.add("can_restrict_members")
-            if member.can_delete_messages:
-                perms.add("can_delete_messages")
-            if member.can_pin_messages:
-                perms.add("can_pin_messages")
-            if member.can_promote_members:
-                perms.add("can_promote_members")
-            if member.can_change_info:
-                perms.add("can_change_info")
-            if member.can_invite_users:
-                perms.add("can_invite_users")
-
-            ADMIN_CACHE[cache_key] = (now, perms, False, is_anon)
-            return is_anon
-        else:
-            ADMIN_CACHE[cache_key] = (now, set(), False, False)
-            return False
-    except Exception:
-        return False
+    allowed, _role, _can_del = await AUTH_SERVICE.check_manager_authorization(
+        bot=bot,
+        chat_id=chat_id,
+        user_id=user_id,
+        sender_chat_id=sender_chat_id,
+        is_dm=is_dm,
+    )
+    return allowed
 
 
 async def check_can_manage_promote_powers(
@@ -894,6 +891,21 @@ MENTION_SCHEDULER = MentionScheduler(
     settings_provider=lambda cid: CHAT_SETTINGS[cid],
     permission_validator=_validate_mention_schedule_perms,
     title_resolver=_mention_title_resolver,
+)
+
+# ==============================================================================
+# MEMBER PROFILE CHECKS & CENTRALIZED AUTHORIZATION SERVICES
+# ==============================================================================
+AUTH_SERVICE = AuthorizationService(
+    settings_provider=lambda cid: CHAT_SETTINGS[cid],
+    authorized_admins_cache=AUTHORIZED_ADMINS_CACHE,
+    admin_cache=ADMIN_CACHE,
+    admin_cache_ttl=ADMIN_CACHE_TTL,
+)
+PROFILE_INSPECTOR = ProfileInspectionService(
+    ttl_seconds=300.0,
+    max_cache_entries=5000,
+    max_concurrency=5,
 )
 
 
@@ -1127,7 +1139,8 @@ async def issue_warn_and_notify(
     target_user: types.User,
     admin_id: int,
     reason: str,
-    reply_to_message_id: Optional[int] = None
+    reply_to_message_id: Optional[int] = None,
+    force_warn: bool = False
 ) -> None:
     """
     Issues a warning increment in memory and MongoDB, evaluates warning ceiling,
@@ -1139,7 +1152,7 @@ async def issue_warn_and_notify(
     settings = CHAT_SETTINGS[chat_id]
 
     # Automated violation warnings generated by the bot honor the auto_warn_enabled toggle
-    if admin_id == bot.id and not settings.get("auto_warn_enabled", True):
+    if admin_id == bot.id and not force_warn and not settings.get("auto_warn_enabled", True):
         return
 
     ceiling = max(1, int(settings.get("warn_limit", 3)))
@@ -1720,6 +1733,18 @@ async def handle_chat_join_request(request: ChatJoinRequest, bot: Bot) -> None:
             print(f"[APPROVAL ERROR] Failed to auto-approve user {user.id} in chat {chat_id}: {e}", flush=True)
 
 
+@router.my_chat_member()
+async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot) -> None:
+    """Registers groups immediately when the bot joins or is promoted so DM menus list them right away."""
+    if not event.chat or event.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    chat_id = event.chat.id
+    title = event.chat.title or CHAT_TITLES.get(chat_id) or "Group"
+    CHAT_TITLES[chat_id] = title
+    settings = CHAT_SETTINGS[chat_id]
+    DatabaseService.save_settings_background(chat_id, title, settings)
+
+
 @router.chat_member()
 async def handle_chat_member_updated(event: types.ChatMemberUpdated, bot: Bot) -> None:
     """
@@ -1737,6 +1762,14 @@ async def handle_chat_member_updated(event: types.ChatMemberUpdated, bot: Bot) -
 
     old_status = event.old_chat_member.status if event.old_chat_member else None
     new_status = event.new_chat_member.status
+
+    # Always refresh admin cache when role/anonymous rights change; revoke MANAGER auth on demotion/removal
+    was_tg_admin = old_status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+    is_now_tg_admin = new_status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+    if was_tg_admin or is_now_tg_admin or old_status != new_status:
+        AUTH_SERVICE.invalidate_admin_cache(chat_id, user.id)
+    if was_tg_admin and not is_now_tg_admin:
+        AUTH_SERVICE.revoke_authorized_admin_local_and_db(chat_id, user.id)
 
     # Check transition to MEMBER or RESTRICTED from non-member
     was_member = old_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
@@ -1812,6 +1845,9 @@ async def _execute_group_mention_trigger(message: Message, bot: Bot, trigger_kin
     sender_chat_id = message.sender_chat.id if message.sender_chat else None
 
     if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
+        # Ensure non-admin @all messages still pass through anti-spam/link/word moderation filters
+        if trigger_kind == "at":
+            await message_media_and_link_interceptor(message, bot)
         await send_ephemeral(message, "⚠️ Only authorized group administrators can use Mention-All.", delay=5)
         return
 
@@ -1914,6 +1950,221 @@ async def handle_mention_optin(message: Message, bot: Bot) -> None:
     chat_title = CHAT_TITLES.get(chat_id) or await get_cached_chat_title(bot, chat_id)
     DatabaseService.save_settings_background(chat_id, chat_title, s)
     await send_ephemeral(message, f"🔔 <b>{html.escape(user.first_name)}</b> opted back into Mention-All alerts.", delay=5)
+
+
+# ==============================================================================
+# MEMBER PROFILE VERIFICATION ENGINE (BIO LINKS & CONNECTED CHANNELS)
+# ==============================================================================
+_HYDRATED_EXEMPTION_CHATS: set = set()
+
+
+async def get_profile_exemption_cached(chat_id: int, user_id: int) -> Dict[str, Any]:
+    """Returns group-specific profile exemption record from RAM cache with lazy MongoDB fallback."""
+    chat_map = PROFILE_EXEMPTIONS_CACHE.get(chat_id)
+    if chat_map and user_id in chat_map:
+        return chat_map[user_id]
+    if chat_id not in _HYDRATED_EXEMPTION_CHATS and MongoDBManager.is_connected():
+        _HYDRATED_EXEMPTION_CHATS.add(chat_id)
+        try:
+            doc = await DatabaseService.get_profile_exemption(chat_id, user_id)
+            if doc:
+                PROFILE_EXEMPTIONS_CACHE[chat_id][user_id] = doc
+                return doc
+        except Exception:
+            pass
+    return {"exempt_bio_links": False, "exempt_connected_channel": False}
+
+
+async def verify_member_profile_on_message(message: Message, bot: Bot) -> bool:
+    """
+    Executes Bio Links Check and Connected Channel Check on incoming group messages.
+    Returns True if the message was deleted / punished and downstream custom filters should stop.
+    Never punishes when profile retrieval fails or returns unavailable metadata.
+    """
+    if not message or not message.chat or message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return False
+    user = message.from_user
+    if not user or user.is_bot:
+        return False
+    # Skip anonymous group/channel/service senders (no personal profile to punish)
+    if message.sender_chat is not None or user.id in (1087968824, 777000):
+        return False
+
+    chat_id = message.chat.id
+    settings = CHAT_SETTINGS[chat_id]
+    bio_enabled = bool(settings.get("check_bio_links", True))
+    chan_enabled = bool(settings.get("check_connected_channel", False))
+    if not bio_enabled and not chan_enabled:
+        return False
+
+    # Prevent duplicate punishment on repeated processing of the exact same message
+    msg_key = (chat_id, int(message.message_id))
+    if msg_key in _PROCESSED_PROFILE_MSG_IDS:
+        return False
+    _PROCESSED_PROFILE_MSG_IDS.append(msg_key)
+
+    exemption = await get_profile_exemption_cached(chat_id, user.id)
+    free_bio = bool(exemption.get("exempt_bio_links", exemption.get("free_bio", False)))
+    free_channel = bool(exemption.get("exempt_connected_channel", exemption.get("free_channel", False)))
+
+    tg_role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, user.id)
+    is_tg_admin = tg_role in ("owner", "anon_admin", "tg_admin")
+
+    need_bio = bio_enabled and (not free_bio) and not (is_tg_admin and settings.get("allow_admin_bio_links", True))
+    need_channel = chan_enabled and (not free_channel) and not (is_tg_admin and settings.get("allow_admin_connected_channels", True))
+    if not need_bio and not need_channel:
+        return False
+
+    snapshot: ProfileSnapshot = await PROFILE_INSPECTOR.get_profile(
+        user_id=user.id,
+        mtproto_client=MTPROTO_CLIENT,
+        aiogram_bot=bot,
+        username=user.username,
+        chat_id=chat_id,
+        message_id=message.message_id,
+        need_channel=need_channel,
+    )
+
+    bio_links: List[str] = []
+    bio_violated = False
+    if need_bio and snapshot.bio_available and snapshot.bio_text:
+        bio_links = extract_bio_links(snapshot.bio_text)
+        bio_violated = len(bio_links) > 0
+
+    chan_violated = bool(need_channel and snapshot.channel_available and snapshot.personal_channel_id)
+
+    if not bio_violated and not chan_violated:
+        return False
+
+    bio_action = normalize_punishment_action(settings.get("bio_links_punishment", "delete_warn"))
+    bio_dur = int(settings.get("bio_links_punishment_duration", 86400) or 0)
+    chan_action = normalize_punishment_action(settings.get("connected_channel_punishment", "delete_warn"))
+    chan_dur = int(settings.get("connected_channel_punishment_duration", 86400) or 0)
+
+    do_delete, action, duration_sec, reason = resolve_combined_profile_punishment(
+        bio_violated=bio_violated,
+        bio_action=bio_action,
+        bio_duration=bio_dur,
+        chan_violated=chan_violated,
+        chan_action=chan_action,
+        chan_duration=chan_dur,
+    )
+    if not do_delete and action == "none":
+        return False
+
+    METRICS["violations_handled"] += 1
+    delete_ok = False
+    limitation_notes: List[str] = []
+
+    if do_delete:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=message.message_id)
+            delete_ok = True
+        except Exception as de:
+            limitation_notes.append(f"Message deletion failed: {de}")
+
+    punishment_applied = False
+    until_ts = datetime.now(timezone.utc) + timedelta(seconds=duration_sec) if duration_sec > 0 else None
+
+    if action == "warn":
+        await issue_warn_and_notify(bot, chat_id, user, bot.id or 0, reason, force_warn=True)
+        punishment_applied = True
+    elif action == "mute":
+        if tg_role == "owner":
+            limitation_notes.append("Telegram prohibits muting the group owner (never auto-demoting).")
+        else:
+            try:
+                await bot.restrict_chat_member(
+                    chat_id=chat_id,
+                    user_id=user.id,
+                    permissions=ChatPermissions(
+                        can_send_messages=False,
+                        can_send_media_messages=False,
+                        can_send_other_messages=False,
+                        can_add_web_page_previews=False,
+                    ),
+                    until_date=until_ts,
+                )
+                punishment_applied = True
+            except Exception as me:
+                limitation_notes.append(f"Mute rejected by Telegram (administrator protection or missing rights): {me}")
+    elif action == "kick":
+        if tg_role == "owner":
+            limitation_notes.append("Telegram prohibits kicking the group owner (never auto-demoting).")
+        else:
+            try:
+                await bot.ban_chat_member(chat_id=chat_id, user_id=user.id)
+                await bot.unban_chat_member(chat_id=chat_id, user_id=user.id)
+                punishment_applied = True
+            except Exception as ke:
+                limitation_notes.append(f"Kick rejected by Telegram (administrator protection or missing rights): {ke}")
+    elif action == "ban":
+        if tg_role == "owner":
+            limitation_notes.append("Telegram prohibits banning the group owner (never auto-demoting).")
+        else:
+            try:
+                await bot.ban_chat_member(chat_id=chat_id, user_id=user.id, until_date=until_ts)
+                punishment_applied = True
+            except Exception as be:
+                limitation_notes.append(f"Ban rejected by Telegram (administrator protection or missing rights): {be}")
+
+    DatabaseService.log_moderation_background(
+        chat_id,
+        bot.id or 0,
+        user.id,
+        f"profile_{action if action != 'none' else 'delete'}",
+        reason=reason,
+        metadata={
+            "bio_violated": bio_violated,
+            "chan_violated": chan_violated,
+            "deleted": delete_ok,
+            "punishment_applied": punishment_applied,
+            "duration_seconds": duration_sec if is_timed_punishment(action) else None,
+            "limitations": limitation_notes,
+        },
+    )
+
+    user_mention = f"<a href='tg://user?id={user.id}'>{html.escape(user.full_name or user.first_name or str(user.id))}</a>"
+    log_chan = settings.get("log_channel") or settings.get("log_channel_id")
+
+    if action in ("mute", "kick", "ban") or (do_delete and action == "none"):
+        summary_parts = []
+        if delete_ok:
+            summary_parts.append("Message deleted")
+        if action != "none" and punishment_applied:
+            dur_label = f" ({format_duration(duration_sec)})" if is_timed_punishment(action) else ""
+            summary_parts.append(f"{action.title()}{dur_label}")
+        if limitation_notes:
+            summary_parts.append("Partial enforcement due to Telegram limits")
+        if summary_parts:
+            await send_ephemeral(
+                message,
+                f"🛡️ <b>Profile Policy Enforcement</b>\n"
+                f"👤 <b>User:</b> {user_mention}\n"
+                f"📋 <b>Reason:</b> {html.escape(reason)}\n"
+                f"⚖️ <b>Action:</b> {html.escape(', '.join(summary_parts))}",
+                delay=5,
+            )
+
+    if log_chan:
+        lim_block = f"\n⚠️ <b>Telegram Limitations:</b> {html.escape('; '.join(limitation_notes))}" if limitation_notes else ""
+        try:
+            await bot.send_message(
+                chat_id=log_chan,
+                text=(
+                    f"🔦 <b>Profile Check Violation</b>\n"
+                    f"👤 <b>User:</b> {user_mention} (<code>{user.id}</code>)\n"
+                    f"📋 <b>Reason:</b> {html.escape(reason)}\n"
+                    f"⚖️ <b>Configured:</b> {'Delete + ' if do_delete else ''}{html.escape(action.title())}{lim_block}"
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+    elif limitation_notes:
+        print(f"[PROFILE CHECK LIMITATION] chat={chat_id} user={user.id}: {'; '.join(limitation_notes)}", flush=True)
+
+    return bool(delete_ok or (punishment_applied and action in ("mute", "kick", "ban")))
 
 
 # ==============================================================================
@@ -2166,6 +2417,10 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
                     delay=4
                 )
             return
+
+    # 7F. Member Profile Checks (Bio Links & Connected Channel)
+    if await verify_member_profile_on_message(message, bot):
+        return
 
     # 8. Custom Trigger Filters (/filter)
     if raw_text and settings.get("custom_filters"):
@@ -2607,6 +2862,7 @@ async def handle_demote(message: Message, command: CommandObject, bot: Bot) -> N
             can_pin_messages=False,
         )
         ADMIN_CACHE.pop((message.chat.id, target_id), None)
+        AUTH_SERVICE.revoke_authorized_admin_local_and_db(message.chat.id, target_id)
         mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name or f'User {target_id}')}</a>"
         await message.answer(f"👤 <b>Demoted:</b> {mention}. Administrator privileges revoked.", parse_mode=ParseMode.HTML)
         DatabaseService.log_moderation_background(message.chat.id, user_id, target_id, "demote")
@@ -3199,17 +3455,35 @@ def generate_captcha_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboa
     ])
 
 
+EXEMPT_DEFAULT_TYPE: Dict[Tuple[int, int], str] = {}  # (user_id, chat_id) -> "both"|"bio"|"channel"
+EXEMPT_SEARCH_FILTERS: Dict[Tuple[int, int], str] = {}  # (user_id, chat_id) -> lowercase query
+
+
 def format_checks_text(chat_title: str, s: Dict[str, Any]) -> str:
-    bio = "🟢 Active" if s.get("check_bio_links", True) else "🔴 Disabled"
-    av = "🟢 Required" if s.get("check_avatar") else "⚪ Disabled"
-    un = "🟢 Required" if s.get("check_username") else "⚪ Disabled"
+    bio = "🟢 ON" if s.get("check_bio_links", True) else "⚪ OFF"
+    chan = "🟢 ON" if s.get("check_connected_channel", False) else "⚪ OFF"
+    av = "🟢 ON" if s.get("check_avatar") else "⚪ OFF"
+    un = "🟢 ON" if s.get("check_username") else "⚪ OFF"
+    bio_p = format_punishment_summary(
+        s.get("bio_links_punishment", "delete_warn"),
+        int(s.get("bio_links_punishment_duration", 86400) or 0),
+        format_duration,
+    )
+    chan_p = format_punishment_summary(
+        s.get("connected_channel_punishment", "delete_warn"),
+        int(s.get("connected_channel_punishment_duration", 86400) or 0),
+        format_duration,
+    )
     return (
-        "<b>Manager</b>\n"
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
         "🔦 <b>Member Profile Checks</b>\n"
-        "Screen incoming accounts to block bots, self-promoters, and blank profiles.\n\n"
+        "Screen member profiles independently for biography links and connected personal channels.\n\n"
         f"• <b>Bio Links Check:</b> {bio}\n"
+        f"• <b>Connected Channel Check:</b> {chan}\n"
         f"• <b>Require Profile Avatar:</b> {av}\n"
-        f"• <b>Require @Username:</b> {un}"
+        f"• <b>Require @Username:</b> {un}\n"
+        f"• <b>Bio Links Punishment:</b> <code>{html.escape(bio_p)}</code>\n"
+        f"• <b>Connected Channel Punishment:</b> <code>{html.escape(chan_p)}</code>"
     )
 
 
@@ -3217,14 +3491,283 @@ def generate_checks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
     prefix = "dm:" if is_dm else "set:"
     s = CHAT_SETTINGS[chat_id]
     bio = "🟢 ON" if s.get("check_bio_links", True) else "⚪ OFF"
+    chan = "🟢 ON" if s.get("check_connected_channel", False) else "⚪ OFF"
     av = "🟢 ON" if s.get("check_avatar") else "⚪ OFF"
     un = "🟢 ON" if s.get("check_username") else "⚪ OFF"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🔗 Bio Links: {bio}", callback_data=f"{prefix}toggle:check_bio_links:{chat_id}:checks")],
-        [InlineKeyboardButton(text=f"👤 Require Avatar: {av}", callback_data=f"{prefix}toggle:check_avatar:{chat_id}:checks")],
-        [InlineKeyboardButton(text=f"📛 Require Username: {un}", callback_data=f"{prefix}toggle:check_username:{chat_id}:checks")],
+        [InlineKeyboardButton(text=f"🔗 Bio Links Check — {bio}", callback_data=f"{prefix}toggle:check_bio_links:{chat_id}:checks")],
+        [InlineKeyboardButton(text=f"📢 Connected Channel Check — {chan}", callback_data=f"{prefix}toggle:check_connected_channel:{chat_id}:checks")],
+        [InlineKeyboardButton(text=f"👤 Require Profile Avatar — {av}", callback_data=f"{prefix}toggle:check_avatar:{chat_id}:checks")],
+        [InlineKeyboardButton(text=f"📛 Require Username — {un}", callback_data=f"{prefix}toggle:check_username:{chat_id}:checks")],
+        [InlineKeyboardButton(text="⚖️ Bio Links Punishment", callback_data=f"{prefix}menu:biopunish:{chat_id}")],
+        [InlineKeyboardButton(text="⚖️ Connected Channel Punishment", callback_data=f"{prefix}menu:chanpunish:{chat_id}")],
+        [InlineKeyboardButton(text="🛡️ Administrator Exemptions", callback_data=f"{prefix}menu:adminexempt:{chat_id}")],
+        [InlineKeyboardButton(text="👥 Exempted Members", callback_data=f"{prefix}menu:exemptmembers:{chat_id}")],
+        [InlineKeyboardButton(text="🔐 Authorized Administrators", callback_data=f"{prefix}menu:authadmins:{chat_id}")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")],
     ])
+
+
+def format_profile_punish_text(kind: str, chat_title: str, s: Dict[str, Any]) -> str:
+    is_bio = kind == "bio"
+    title = "Bio Links Punishment" if is_bio else "Connected Channel Punishment"
+    action_key = "bio_links_punishment" if is_bio else "connected_channel_punishment"
+    dur_key = "bio_links_punishment_duration" if is_bio else "connected_channel_punishment_duration"
+    cur_act = normalize_punishment_action(s.get(action_key, "delete_warn"))
+    cur_dur = int(s.get(dur_key, 86400) or 0)
+    summary = format_punishment_summary(cur_act, cur_dur, format_duration)
+    return (
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
+        f"⚖️ <b>{title}</b>\n"
+        f"Select independent enforcement when this profile violation occurs.\n\n"
+        f"• <b>Current Punishment:</b> <code>{html.escape(summary)}</code>"
+    )
+
+
+def generate_profile_punish_keyboard(kind: str, chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    is_bio = kind == "bio"
+    action_key = "bio_links_punishment" if is_bio else "connected_channel_punishment"
+    dur_key = "bio_links_punishment_duration" if is_bio else "connected_channel_punishment_duration"
+    act_cb = "setbp" if is_bio else "setcp"
+    dur_cb = "setbpdur" if is_bio else "setcpdur"
+    cust_sub = "biopunish_dur" if is_bio else "chanpunish_dur"
+
+    cur_act = normalize_punishment_action(s.get(action_key, "delete_warn"))
+    cur_dur = int(s.get(dur_key, 86400) or 0)
+
+    rows: List[List[InlineKeyboardButton]] = []
+    # 3 buttons per row across PUNISHMENT_CHOICES
+    row: List[InlineKeyboardButton] = []
+    for code in PUNISHMENT_CHOICES:
+        mark = "✅ " if cur_act == code else ""
+        label = f"{mark}{PUNISHMENT_LABELS[code]}"
+        row.append(InlineKeyboardButton(text=label, callback_data=f"{prefix}{act_cb}:{code}:{chat_id}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    if is_timed_punishment(cur_act):
+        presets = [
+            (300, "5m"),
+            (1800, "30m"),
+            (3600, "1h"),
+            (86400, "24h"),
+            (604800, "7d"),
+            (0, "Permanent"),
+        ]
+        dur_row1 = []
+        dur_row2 = []
+        for idx, (sec, lbl) in enumerate(presets):
+            mark = "✅ " if cur_dur == sec else ""
+            btn = InlineKeyboardButton(text=f"{mark}{lbl}", callback_data=f"{prefix}{dur_cb}:{sec}:{chat_id}")
+            if idx < 3:
+                dur_row1.append(btn)
+            else:
+                dur_row2.append(btn)
+        rows.append(dur_row1)
+        rows.append(dur_row2)
+        rows.append([InlineKeyboardButton(text="⏱️ Custom Duration", callback_data=f"{prefix}cust:{cust_sub}:{chat_id}")])
+
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:checks:{chat_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_adminexempt_text(chat_title: str, s: Dict[str, Any]) -> str:
+    bio_ex = "🟢 ON (Allowed)" if s.get("allow_admin_bio_links", True) else "🔴 OFF (Enforced)"
+    ch_ex = "🟢 ON (Allowed)" if s.get("allow_admin_connected_channels", True) else "🔴 OFF (Enforced)"
+    return (
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
+        "🛡️ <b>Administrator Exemptions</b>\n"
+        "Control whether Telegram group administrators bypass profile checks.\n\n"
+        f"• <b>Allow Admin Bio Links:</b> {bio_ex}\n"
+        f"• <b>Allow Admin Connected Channels:</b> {ch_ex}\n\n"
+        "<i>Note: Telegram restricts muting, kicking, or banning administrators; "
+        "MANAGER never auto-demotes admins and reports Telegram limits accurately.</i>"
+    )
+
+
+def generate_adminexempt_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    bio_lbl = "🟢 ON" if s.get("allow_admin_bio_links", True) else "⚪ OFF"
+    ch_lbl = "🟢 ON" if s.get("allow_admin_connected_channels", True) else "⚪ OFF"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🔗 Allow Admins With Bio Links: {bio_lbl}", callback_data=f"{prefix}toggle:allow_admin_bio_links:{chat_id}:adminexempt")],
+        [InlineKeyboardButton(text=f"📢 Allow Admins With Connected Channels: {ch_lbl}", callback_data=f"{prefix}toggle:allow_admin_connected_channels:{chat_id}:adminexempt")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:checks:{chat_id}")],
+    ])
+
+
+def _get_filtered_exempted_items(chat_id: int, viewer_id: int = 0) -> Tuple[List[Tuple[int, Dict[str, Any]]], str]:
+    raw_map = PROFILE_EXEMPTIONS_CACHE.get(chat_id, {})
+    items = [
+        (uid, rec)
+        for uid, rec in raw_map.items()
+        if rec.get("exempt_bio_links") or rec.get("exempt_connected_channel")
+    ]
+    items.sort(key=lambda kv: str(kv[1].get("user_name") or kv[1].get("full_name") or kv[0]).lower())
+    query_str = EXEMPT_SEARCH_FILTERS.get((viewer_id, chat_id), "").strip().lower()
+    if query_str:
+        items = [
+            (uid, rec)
+            for uid, rec in items
+            if query_str in str(uid)
+            or query_str in str(rec.get("user_name") or rec.get("full_name") or "").lower()
+            or query_str in str(rec.get("username") or "").lower()
+        ]
+    return items, query_str
+
+
+def format_exemptmembers_text(chat_title: str, s: Dict[str, Any], chat_id: int, page: int = 0, viewer_id: int = 0) -> str:
+    items, query_str = _get_filtered_exempted_items(chat_id, viewer_id)
+    ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "both")
+    type_labels = {"both": "Both (Bio + Channel)", "bio": "Bio Links Only", "channel": "Connected Channel Only"}
+    page_size = 5
+    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    chunk = items[start:start + page_size]
+
+    lines = []
+    for uid, rec in chunk:
+        name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
+        uname = f" (@{html.escape(rec['username'])})" if rec.get("username") else ""
+        badges = []
+        if rec.get("exempt_bio_links"):
+            badges.append("Bio")
+        if rec.get("exempt_connected_channel"):
+            badges.append("Channel")
+        lines.append(f"• {name}{uname} [<code>{uid}</code>] — <b>{' + '.join(badges)}</b>")
+
+    body = "\n".join(lines) if lines else "<i>No matching exempted members in this group.</i>"
+    search_line = f"\n🔎 <b>Search Filter:</b> <code>{html.escape(query_str)}</code>" if query_str else ""
+    return (
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
+        "👥 <b>Profile-Exempted Members</b>\n"
+        f"• <b>New Exemption Mode:</b> <code>{type_labels.get(ex_type, 'Both')}</code>\n"
+        f"• <b>Total Showing:</b> <code>{len(items)}</code> (Page {page + 1}/{total_pages}){search_line}\n\n"
+        f"{body}\n\n"
+        "<i>Group-only exemptions never disable spam, flood, or banned-word moderation.</i>"
+    )
+
+
+def generate_exemptmembers_keyboard(chat_id: int, is_dm: bool = False, page: int = 0, viewer_id: int = 0) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    items, query_str = _get_filtered_exempted_items(chat_id, viewer_id)
+    ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "both")
+    page_size = 5
+    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    chunk = items[start:start + page_size]
+
+    rows: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text=("✅ " if ex_type == "both" else "") + "Both", callback_data=f"{prefix}extype:both:{chat_id}"),
+            InlineKeyboardButton(text=("✅ " if ex_type == "bio" else "") + "Bio Only", callback_data=f"{prefix}extype:bio:{chat_id}"),
+            InlineKeyboardButton(text=("✅ " if ex_type == "channel" else "") + "Channel Only", callback_data=f"{prefix}extype:channel:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="➕ Add Exemption", callback_data=f"{prefix}cust:exadd:{chat_id}"),
+            InlineKeyboardButton(text="🔎 Search Member", callback_data=f"{prefix}cust:exsearch:{chat_id}"),
+        ],
+    ]
+    if query_str:
+        rows.append([InlineKeyboardButton(text="🔄 Clear Search Filter", callback_data=f"{prefix}exsearchclr:{chat_id}")])
+
+    for uid, rec in chunk:
+        name = str(rec.get("user_name") or rec.get("full_name") or f"User {uid}")[:18]
+        mode_lbl = "Both" if (rec.get("exempt_bio_links") and rec.get("exempt_connected_channel")) else ("Bio" if rec.get("exempt_bio_links") else "Chan")
+        rows.append([
+            InlineKeyboardButton(text=f"🔁 {name} ({mode_lbl})", callback_data=f"{prefix}exmemtype:{chat_id}:{uid}:{page}"),
+            InlineKeyboardButton(text="🗑️ Remove", callback_data=f"{prefix}exrem:{chat_id}:{uid}:{page}"),
+        ])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️ Prev", callback_data=f"{prefix}exlist:{page - 1}:{chat_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"{prefix}exlist:{page + 1}:{chat_id}"))
+        if nav:
+            rows.append(nav)
+
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:checks:{chat_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_authadmins_text(chat_title: str, s: Dict[str, Any], chat_id: int, page: int = 0) -> str:
+    auth_map = AUTHORIZED_ADMINS_CACHE.get(chat_id, {})
+    items = sorted(auth_map.items(), key=lambda kv: str(kv[1].get("user_name") or kv[1].get("full_name") or kv[0]).lower())
+    page_size = 5
+    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    chunk = items[start:start + page_size]
+
+    deleg_policy = "🟢 Enabled" if s.get("admin_delegation_enabled", False) else "🔴 Disabled (Owner/Anon Only)"
+    lines = []
+    for uid, rec in chunk:
+        name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
+        uname = f" (@{html.escape(rec['username'])})" if rec.get("username") else ""
+        del_lbl = " | 🔑 Delegated" if rec.get("can_delegate") else ""
+        lines.append(f"• {name}{uname} [<code>{uid}</code>]{del_lbl}")
+
+    body = "\n".join(lines) if lines else "<i>No explicitly authorized admins added yet.</i>"
+    return (
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
+        "🔐 <b>Authorized Administrators</b>\n"
+        "Only Group Owner, Verified Anonymous Admins, and Authorized Admins may change MANAGER settings.\n\n"
+        f"• <b>Admin Delegation Policy:</b> {deleg_policy}\n"
+        f"• <b>Authorized Admins:</b> <code>{len(items)}</code> (Page {page + 1}/{total_pages})\n\n"
+        f"{body}\n\n"
+        "<i>Demoted Telegram admins are automatically invalidated and removed.</i>"
+    )
+
+
+def generate_authadmins_keyboard(chat_id: int, is_dm: bool = False, page: int = 0) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    deleg_on = bool(s.get("admin_delegation_enabled", False))
+    auth_map = AUTHORIZED_ADMINS_CACHE.get(chat_id, {})
+    items = sorted(auth_map.items(), key=lambda kv: str(kv[1].get("user_name") or kv[1].get("full_name") or kv[0]).lower())
+    page_size = 5
+    total_pages = max(1, (len(items) + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    chunk = items[start:start + page_size]
+
+    rows: List[List[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(
+            text=f"🤝 Allow Delegated Admins: {'🟢 ON' if deleg_on else '⚪ OFF'}",
+            callback_data=f"{prefix}authdeleg_policy:{chat_id}",
+        )],
+        [InlineKeyboardButton(text="➕ Add Authorized Admin", callback_data=f"{prefix}cust:authadd:{chat_id}")],
+    ]
+
+    for uid, rec in chunk:
+        name = str(rec.get("user_name") or rec.get("full_name") or f"User {uid}")[:16]
+        del_icon = "🔑" if rec.get("can_delegate") else "🔒"
+        rows.append([
+            InlineKeyboardButton(text=f"{del_icon} Delegate: {name}", callback_data=f"{prefix}authdelg:{chat_id}:{uid}:{page}"),
+            InlineKeyboardButton(text="❌ Revoke", callback_data=f"{prefix}authrem:{chat_id}:{uid}:{page}"),
+        ])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️ Prev", callback_data=f"{prefix}authlist:{page - 1}:{chat_id}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"{prefix}authlist:{page + 1}:{chat_id}"))
+        if nav:
+            rows.append(nav)
+
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:checks:{chat_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def format_admincall_text(chat_title: str, s: Dict[str, Any]) -> str:
@@ -4823,7 +5366,7 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
             except ValueError:
                 target_cid = None
 
-            if target_cid and await check_can_setup_bot(bot, target_cid, user_id):
+            if target_cid and await check_can_setup_bot(bot, target_cid, user_id, is_dm=True):
                 PENDING_CUSTOM_WARN[user_id] = target_cid
                 title = await get_cached_chat_title(bot, target_cid)
                 text = format_warn_custom_text(title, CHAT_SETTINGS[target_cid])
@@ -4847,7 +5390,7 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                 if subname_param == "admadd":
                     has_perm = await check_can_manage_promote_powers(bot, target_cid, user_id)
                 else:
-                    has_perm = await check_can_setup_bot(bot, target_cid, user_id)
+                    has_perm = await check_can_setup_bot(bot, target_cid, user_id, is_dm=True)
             if target_cid and has_perm:
                 PENDING_CUSTOM_INPUT[user_id] = (target_cid, subname_param)
                 title = await get_cached_chat_title(bot, target_cid)
@@ -4944,7 +5487,7 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                 target_cid = -int(raw_id) if not raw_id.startswith("-") else int(raw_id)
             except Exception:
                 target_cid = None
-            if target_cid and await check_can_setup_bot(bot, target_cid, user_id):
+            if target_cid and await check_can_setup_bot(bot, target_cid, user_id, is_dm=True):
                 PENDING_CUSTOM_INPUT[user_id] = (target_cid, f"broadcast:{scope}")
                 title = await get_cached_chat_title(bot, target_cid)
                 target_count = sum(1 for m in ACCEPTED_MEMBERS_CACHE.values() if target_cid in m.get("chat_ids", [])) if scope == "chat" else len(ACCEPTED_MEMBERS_CACHE)
@@ -4959,7 +5502,7 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
                 return
 
         if target_cid:
-            if await check_can_setup_bot(bot, target_cid, user_id):
+            if await check_can_setup_bot(bot, target_cid, user_id, is_dm=True):
                 title = await get_cached_chat_title(bot, target_cid)
                 text = format_settings_hub_text(title)
                 try:
@@ -4993,9 +5536,9 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
     # 2B. Direct /settings command in private DM (without args)
     if command and command.command.lower() == "settings":
         authorized_chats = []
-        known_cids = {cid for cid in CHAT_SETTINGS.keys() if cid < 0}
+        known_cids = await _discover_known_group_ids()
         for cid in known_cids:
-            if await check_can_setup_bot(bot, cid, user_id) or await check_can_manage_promote_powers(bot, cid, user_id):
+            if await check_can_setup_bot(bot, cid, user_id, is_dm=True) or await check_can_manage_promote_powers(bot, cid, user_id):
                 title = await get_cached_chat_title(bot, cid)
                 authorized_chats.append((cid, title))
 
@@ -5072,22 +5615,15 @@ async def handle_dm_main_menu(query: CallbackQuery, bot: Bot) -> None:
     await query.answer()
 
 
-@router.callback_query(F.data.in_({"dm:manage_settings", "dm:refresh_groups", "dm:switch_group"}))
-async def handle_dm_manage_settings(query: CallbackQuery, bot: Bot) -> None:
-    """Displays authorized groups for configuration from private DM and allows switching between groups."""
-    user_id = query.from_user.id
-    bot_user = await bot.get_me()
-
-    # If triggered from inside a group chat, open deep-link to PM group switcher
-    if query.message and query.message.chat.type != ChatType.PRIVATE:
-        bot_username = bot_user.username or BOT_IDENTITY.get("username", "personal_guardBot")
-        await query.answer(url=f"https://t.me/{bot_username}?start=switch_group")
-        return
-
-    LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
-
-    authorized_chats = []
+async def _discover_known_group_ids() -> set:
+    """Collects all known negative group IDs across memory caches and MongoDB."""
     known_cids = {cid for cid in CHAT_SETTINGS.keys() if cid < 0}
+    known_cids.update(cid for cid in CHAT_TITLES.keys() if cid < 0)
+    known_cids.update(cid for cid in AUTHORIZED_ADMINS_CACHE.keys() if cid < 0)
+    for m in ACCEPTED_MEMBERS_CACHE.values():
+        for cid in m.get("chat_ids", []):
+            if cid and int(cid) < 0:
+                known_cids.add(int(cid))
     if MongoDBManager.is_connected():
         try:
             db = MongoDBManager.get_database()
@@ -5107,9 +5643,28 @@ async def handle_dm_manage_settings(query: CallbackQuery, bot: Bot) -> None:
                             s["excepted_admins"] = list(cur)
         except Exception as e:
             print(f"[DM SETTINGS NOTICE] MongoDB lookup: {e}")
+    return known_cids
+
+
+@router.callback_query(F.data.in_({"dm:manage_settings", "dm:refresh_groups", "dm:switch_group"}))
+async def handle_dm_manage_settings(query: CallbackQuery, bot: Bot) -> None:
+    """Displays authorized groups for configuration from private DM and allows switching between groups."""
+    user_id = query.from_user.id
+    bot_user = await bot.get_me()
+
+    # If triggered from inside a group chat, open deep-link to PM group switcher
+    if query.message and query.message.chat.type != ChatType.PRIVATE:
+        bot_username = bot_user.username or BOT_IDENTITY.get("username", "personal_guardBot")
+        await query.answer(url=f"https://t.me/{bot_username}?start=switch_group")
+        return
+
+    LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
+
+    authorized_chats = []
+    known_cids = await _discover_known_group_ids()
 
     for cid in known_cids:
-        if await check_can_setup_bot(bot, cid, user_id) or await check_can_manage_promote_powers(bot, cid, user_id):
+        if await check_can_setup_bot(bot, cid, user_id, is_dm=True) or await check_can_manage_promote_powers(bot, cid, user_id):
             title = await get_cached_chat_title(bot, cid)
             authorized_chats.append((cid, title))
 
@@ -5170,7 +5725,7 @@ async def handle_dm_select_group(query: CallbackQuery, bot: Bot) -> None:
     LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
 
     chat_title = await get_cached_chat_title(bot, chat_id)
-    if await check_can_setup_bot(bot, chat_id, user_id):
+    if await check_can_setup_bot(bot, chat_id, user_id, is_dm=True):
         text = format_settings_hub_text(chat_title)
         kb = generate_settings_page1_keyboard(chat_id, is_dm=True)
     elif await check_can_manage_promote_powers(bot, chat_id, user_id):
@@ -5254,7 +5809,10 @@ async def handle_dm_help_callback(query: CallbackQuery) -> None:
         "• <code>/show [reason]</code> - (Reply only) Forward report to admins in PM\n"
         "• <code>/addexcept</code> - Designate admin to receive confidential reports\n"
         "• <code>/remexcept</code> - Remove admin from report recipients\n"
-        "• <code>/excepted</code> - List currently configured Excepted Admins\n\n"
+        "• <code>/excepted</code> - List currently configured Excepted Admins\n"
+        "• <code>/free</code>, <code>/freebio</code>, <code>/freechannel</code> - Exempt member from profile checks\n"
+        "• <code>/unfree</code>, <code>/unfreebio</code>, <code>/unfreechannel</code>, <code>/freelist</code> - Manage profile exemptions\n"
+        "• <code>/addadmin</code>, <code>/remadmin</code>, <code>/adminlist</code> - Manage group Authorized Admins\n\n"
         f"<i>Engine loop: <code>{LOOP_ENGINE}</code> | Sub-second latency active.</i>"
     )
     back_markup = InlineKeyboardMarkup(inline_keyboard=[
@@ -5285,6 +5843,16 @@ def render_submenu(subname: str, chat_title: str, s: Dict[str, Any], chat_id: in
         return format_captcha_text(chat_title, s), generate_captcha_keyboard(chat_id, is_dm=is_dm)
     elif subname == "checks":
         return format_checks_text(chat_title, s), generate_checks_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "biopunish":
+        return format_profile_punish_text("bio", chat_title, s), generate_profile_punish_keyboard("bio", chat_id, is_dm=is_dm)
+    elif subname == "chanpunish":
+        return format_profile_punish_text("channel", chat_title, s), generate_profile_punish_keyboard("channel", chat_id, is_dm=is_dm)
+    elif subname == "adminexempt":
+        return format_adminexempt_text(chat_title, s), generate_adminexempt_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "exemptmembers":
+        return format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=0), generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=0, viewer_id=0)
+    elif subname == "authadmins":
+        return format_authadmins_text(chat_title, s, chat_id=chat_id, page=0), generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=0)
     elif subname == "admincall":
         return format_admincall_text(chat_title, s), generate_admincall_keyboard(chat_id, is_dm=is_dm)
     elif subname == "blocks":
@@ -5390,6 +5958,10 @@ async def render_submenu_with_bot(
             format_admperm_text(chat_title, s, live_admins=live_admins, bot_id=bot_id),
             generate_admperm_keyboard(chat_id, is_dm=is_dm, live_admins=live_admins, bot_id=bot_id),
         )
+    if subname == "exemptmembers":
+        return format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0), generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=0)
+    if subname == "authadmins":
+        return format_authadmins_text(chat_title, s, chat_id=chat_id, page=0), generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=0)
     return render_submenu(subname, chat_title, s, chat_id, is_dm)
 
 
@@ -5420,6 +5992,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         "open_here", "close", "toggle_rules_perm",
         "ma_start", "ma_cancel",
         "ms_toggle", "ms_confirm", "ms_mode", "ms_next", "ms_reset", "ms_del",
+        "exsearchclr", "authdeleg_policy",
     ):
         try:
             chat_id = int(parts[2])
@@ -5440,13 +6013,21 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         except ValueError:
             await query.answer()
             return
-    elif action in ("ma_emoji", "ms_dur"):
+    elif action in ("ma_emoji", "ms_dur", "setbp", "setcp", "extype"):
         key = parts[2]
         try:
             chat_id = int(parts[3])
         except (ValueError, IndexError):
             await query.answer()
             return
+    elif action in ("setbpdur", "setcpdur", "exlist", "authlist"):
+        try:
+            target_len = int(parts[2])
+            chat_id = int(parts[3])
+        except (ValueError, IndexError):
+            await query.answer()
+            return
+        subname = {"setbpdur": "biopunish", "setcpdur": "chanpunish", "exlist": "exemptmembers", "authlist": "authadmins"}[action]
     elif action == "dp":
         key = parts[2]
         try:
@@ -5463,6 +6044,15 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.answer()
             return
         subname = "admsel"
+    elif action in ("exrem", "exmemtype", "authrem", "authdelg"):
+        try:
+            chat_id = int(parts[2])
+            target_uid = int(parts[3])
+            target_len = int(parts[4]) if len(parts) > 4 else 0
+        except (ValueError, IndexError):
+            await query.answer()
+            return
+        subname = "exemptmembers" if action in ("exrem", "exmemtype") else "authadmins"
     elif action == "ap":
         key = parts[2]
         try:
@@ -5500,17 +6090,19 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 
     user_id = query.from_user.id
     sender_chat_id = query.message.sender_chat.id if query.message and query.message.sender_chat else None
+    is_dm = query.message.chat.type == ChatType.PRIVATE if query.message else False
 
     # STRICT ACCESS CONTROL:
     # - Promote Powers & Per-Admin Permissions are accessible ONLY to Owner, Anonymous Admin,
     #   Exempt Admin, OR Admin with 'Add Admins' (can_promote_members) right.
-    # - All other group settings remain strictly restricted to Owner, Anonymous Admin, or Exempt Admin.
+    # - All other group settings remain strictly restricted to Owner, Anonymous Admin,
+    #   Authorized Admin (/addadmin), or Exempted Admin.
     is_promote_powers_action = (
         action in ("dp", "dp_preset", "admsel", "ap", "admapply", "admdef", "admdel")
         or (action == "menu" and subname in ("promotepowers", "defperm", "admperm"))
         or (action == "cust" and subname == "admadd")
     )
-    can_full_setup = await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id)
+    can_full_setup = await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id, is_dm=is_dm)
     can_promote_powers = can_full_setup or await check_can_manage_promote_powers(bot, chat_id, user_id, sender_chat_id)
 
     if action in ("open_here", "close"):
@@ -5527,7 +6119,6 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             return
 
     s = CHAT_SETTINGS[chat_id]
-    is_dm = query.message.chat.type == ChatType.PRIVATE if query.message else False
     if is_dm and query.message:
         LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
     chat_title = await get_cached_chat_title(bot, chat_id)
@@ -5805,7 +6396,11 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         if not await check_admin_rights(bot, chat_id, user_id, sender_chat_id=sender_chat_id):
             await query.answer("❌ You lack active administrator permissions in this group.", show_alert=True)
             return
-        ann_text, ann_entities = parse_html_for_telethon(draft.get("raw_text", ""))
+        if draft_entities := draft.get("tl_entities"):
+            ann_text = draft.get("raw_text", "")
+            ann_entities = list(draft_entities)
+        else:
+            ann_text, ann_entities = parse_html_for_telethon(draft.get("raw_text", ""))
         started, status_msg = await MENTION_MANAGER.start_operation(
             chat_id=chat_id,
             initiator_id=user_id,
@@ -6024,6 +6619,162 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         await query.answer(f"Warn Expiry: {format_duration_long(s['warn_expiry'], zero_label='Never')}")
         return
 
+    # 5C. Member Profile Checks Punishments, Exemptions & Authorized Admin Management
+    if action in ("setbp", "setcp"):
+        is_bio = action == "setbp"
+        s["bio_links_punishment" if is_bio else "connected_channel_punishment"] = normalize_punishment_action(key)
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        target_sub = "biopunish" if is_bio else "chanpunish"
+        text, kb = render_submenu(target_sub, chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Updated: {PUNISHMENT_LABELS.get(normalize_punishment_action(key), key)}")
+        return
+
+    if action in ("setbpdur", "setcpdur"):
+        is_bio = action == "setbpdur"
+        s["bio_links_punishment_duration" if is_bio else "connected_channel_punishment_duration"] = max(0, min(31536000, target_len))
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        target_sub = "biopunish" if is_bio else "chanpunish"
+        text, kb = render_submenu(target_sub, chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Duration: {format_duration_long(max(0, min(31536000, target_len)), zero_label='Permanent')}")
+        return
+
+    if action == "extype":
+        EXEMPT_DEFAULT_TYPE[(user_id, chat_id)] = key if key in ("both", "bio", "channel") else "both"
+        text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=user_id)
+        kb = generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=0, viewer_id=user_id)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Exemption type: {key.title()}")
+        return
+
+    if action == "exsearchclr":
+        EXEMPT_SEARCH_FILTERS.pop((user_id, chat_id), None)
+        text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=user_id)
+        kb = generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=0, viewer_id=user_id)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Search filter cleared.")
+        return
+
+    if action == "exlist":
+        text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=target_len, viewer_id=user_id)
+        kb = generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=target_len, viewer_id=user_id)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer()
+        return
+
+    if action == "exrem":
+        PROFILE_EXEMPTIONS_CACHE[chat_id].pop(target_uid, None)
+        DatabaseService.delete_profile_exemption_background(chat_id, target_uid)
+        text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=target_len, viewer_id=user_id)
+        kb = generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=target_len, viewer_id=user_id)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Exemption removed.")
+        return
+
+    if action == "exmemtype":
+        rec = PROFILE_EXEMPTIONS_CACHE.get(chat_id, {}).get(target_uid)
+        if rec:
+            fb, fc = bool(rec.get("exempt_bio_links")), bool(rec.get("exempt_connected_channel"))
+            if fb and fc:
+                rec["exempt_bio_links"], rec["exempt_connected_channel"] = True, False
+            elif fb and not fc:
+                rec["exempt_bio_links"], rec["exempt_connected_channel"] = False, True
+            else:
+                rec["exempt_bio_links"], rec["exempt_connected_channel"] = True, True
+            rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+            DatabaseService.upsert_profile_exemption_background(rec)
+        text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=target_len, viewer_id=user_id)
+        kb = generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=target_len, viewer_id=user_id)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Updated member exemption scope.")
+        return
+
+    if action == "authlist":
+        text = format_authadmins_text(chat_title, s, chat_id=chat_id, page=target_len)
+        kb = generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=target_len)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer()
+        return
+
+    if action == "authdeleg_policy":
+        if not await AUTH_SERVICE.can_manage_delegation_policy(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
+            await query.answer("🔒 Only the Group Owner or Verified Anonymous Admins can modify delegation policy.", show_alert=True)
+            return
+        s["admin_delegation_enabled"] = not bool(s.get("admin_delegation_enabled", False))
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text = format_authadmins_text(chat_title, s, chat_id=chat_id, page=0)
+        kb = generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=0)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"Delegation Policy: {'ON' if s['admin_delegation_enabled'] else 'OFF'}")
+        return
+
+    if action == "authdelg":
+        if not await AUTH_SERVICE.can_manage_delegation_policy(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
+            await query.answer("🔒 Only the Group Owner or Verified Anonymous Admins can change per-admin delegation.", show_alert=True)
+            return
+        rec = AUTHORIZED_ADMINS_CACHE.get(chat_id, {}).get(target_uid)
+        if rec:
+            rec["can_delegate"] = not bool(rec.get("can_delegate", False))
+            rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+            DatabaseService.upsert_authorized_admin_background(rec)
+        text = format_authadmins_text(chat_title, s, chat_id=chat_id, page=target_len)
+        kb = generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=target_len)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Updated admin delegation permission.")
+        return
+
+    if action == "authrem":
+        if not await AUTH_SERVICE.can_manage_authorized_admins(
+            bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm
+        ):
+            await query.answer("🔒 You do not have delegation permission to revoke authorized admins.", show_alert=True)
+            return
+        role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, target_uid)
+        if role == "owner":
+            await query.answer("👑 Cannot revoke the Group Owner.", show_alert=True)
+            return
+        AUTH_SERVICE.revoke_authorized_admin_local_and_db(chat_id, target_uid)
+        DatabaseService.log_moderation_background(chat_id, user_id, target_uid, "remadmin", reason="Revoked via DM settings")
+        text = format_authadmins_text(chat_title, s, chat_id=chat_id, page=target_len)
+        kb = generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=target_len)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Authorized admin revoked.")
+        return
+
     # 6. Generic Cycle Option
     if action == "cycle":
         cycles = {
@@ -6057,8 +6808,55 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 
     # 7. Customize Text in PM
     if action == "cust":
+        if subname == "authadd":
+            if not await AUTH_SERVICE.can_manage_authorized_admins(
+                bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm
+            ):
+                await query.answer("🔒 Only Group Owner or Authorized Admins with delegation permission can add authorized admins.", show_alert=True)
+                return
         if is_dm:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+            if subname in ("biopunish_dur", "chanpunish_dur"):
+                lbl = "Bio Links Punishment" if subname == "biopunish_dur" else "Connected Channel Punishment"
+                await query.message.answer(
+                    f"⏱️ <b>Custom {lbl} Duration</b>\n\n"
+                    f"Send duration such as <code>5m</code>, <code>30m</code>, <code>1h</code>, <code>24h</code>, <code>7d</code>, or <code>0</code> for Permanent.\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await query.answer("Send custom duration in PM...")
+                return
+            if subname == "exadd":
+                cur_mode = EXEMPT_DEFAULT_TYPE.get((user_id, chat_id), "both")
+                await query.message.answer(
+                    f"🛡️ <b>Add Profile Exemption ({cur_mode.title()})</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send the member's <b>User ID</b>, <b>@username</b>, or <b>forward a message</b> from them.\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await query.answer("Send member ID or @username in PM...")
+                return
+            if subname == "exsearch":
+                await query.message.answer(
+                    f"🔎 <b>Search Exempted Members</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send part of a member's name, @username, or User ID (or send <code>clear</code> to reset).\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await query.answer("Send search query in PM...")
+                return
+            if subname == "authadd":
+                await query.message.answer(
+                    f"🔐 <b>Add Authorized MANAGER Admin</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send the target Telegram administrator's <b>User ID</b>, <b>@username</b>, or <b>forward a message</b> from them.\n"
+                    f"<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                await query.answer("Send admin ID or @username in PM...")
+                return
             if subname in ("msglength", "message_length", "length"):
                 await query.message.answer(
                     "📏 <b>Enter custom maximum message length:</b>\n\n"
@@ -6977,10 +7775,14 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
     # 1. Handle PENDING_CUSTOM_INPUT (Rules, Welcome, Goodbye, etc.)
     if user_id in PENDING_CUSTOM_INPUT:
         chat_id, subname = PENDING_CUSTOM_INPUT.pop(user_id)
-        if subname == "admadd":
+        if subname == "authadd":
+            authorized = await AUTH_SERVICE.can_manage_authorized_admins(
+                bot, chat_id, user_id, is_dm=True
+            )
+        elif subname == "admadd":
             authorized = await check_can_manage_promote_powers(bot, chat_id, user_id)
         else:
-            authorized = await check_can_setup_bot(bot, chat_id, user_id)
+            authorized = await check_can_setup_bot(bot, chat_id, user_id, is_dm=True)
         if not authorized:
             await message.answer("❌ You are no longer authorized to manage settings for this group.")
             return
@@ -7093,18 +7895,155 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
             return
 
+        # Profile Punishments: Custom Duration
+        if subname in ("biopunish_dur", "chanpunish_dur"):
+            parsed_sec = parse_custom_duration_input(custom_text)
+            if parsed_sec is None:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+                await message.answer(
+                    "❌ <b>Invalid duration!</b> Send values like <code>5m</code>, <code>30m</code>, <code>1h</code>, <code>24h</code>, <code>7d</code>, or <code>0</code> for Permanent.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            is_bio = subname == "biopunish_dur"
+            s["bio_links_punishment_duration" if is_bio else "connected_channel_punishment_duration"] = parsed_sec
+            DatabaseService.save_settings_background(chat_id, chat_title, s)
+            text, kb = render_submenu("biopunish" if is_bio else "chanpunish", chat_title, s, chat_id, True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Profile Exempted Members: Search
+        if subname == "exsearch":
+            if custom_text.lower() in ("clear", "reset", "all", "*"):
+                EXEMPT_SEARCH_FILTERS.pop((user_id, chat_id), None)
+            else:
+                EXEMPT_SEARCH_FILTERS[(user_id, chat_id)] = custom_text.lower()
+            text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=user_id)
+            kb = generate_exemptmembers_keyboard(chat_id, is_dm=True, page=0, viewer_id=user_id)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Profile Exempted Members: Add OR Authorized Admins: Add
+        if subname in ("exadd", "authadd"):
+            t_id: Optional[int] = None
+            t_name: Optional[str] = None
+            t_uname: Optional[str] = None
+            fwd_origin = getattr(message, "forward_origin", None)
+            if fwd_origin and getattr(fwd_origin, "sender_user", None):
+                fu = fwd_origin.sender_user
+                t_id, t_name, t_uname = fu.id, (fu.full_name or fu.first_name), fu.username
+            elif getattr(message, "forward_from", None):
+                fu = message.forward_from
+                t_id, t_name, t_uname = fu.id, (fu.full_name or fu.first_name), fu.username
+            elif custom_text:
+                first_tok = custom_text.split()[0].strip()
+                clean_tok = first_tok.lstrip("@")
+                if clean_tok.isdigit():
+                    t_id = int(clean_tok)
+                else:
+                    handle = clean_tok.lower()
+                    if handle in USERNAME_CACHE:
+                        t_id, t_name = USERNAME_CACHE[handle]
+                        t_uname = clean_tok
+                    else:
+                        try:
+                            cinfo = await bot.get_chat(f"@{clean_tok}")
+                            if cinfo and cinfo.id:
+                                t_id = cinfo.id
+                                t_name = getattr(cinfo, "full_name", None) or getattr(cinfo, "first_name", None) or getattr(cinfo, "title", None) or f"@{clean_tok}"
+                                t_uname = getattr(cinfo, "username", None) or clean_tok
+                        except Exception:
+                            pass
+
+            if not t_id or t_id <= 0:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+                await message.answer(
+                    "❌ <b>Could not resolve target user.</b> Send a numeric User ID, @username, or forward a message from them.\n<i>Send /cancel to abort.</i>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            try:
+                cm = await bot.get_chat_member(chat_id=chat_id, user_id=t_id)
+                if getattr(cm, "user", None):
+                    t_name = cm.user.full_name or cm.user.first_name or t_name
+                    t_uname = cm.user.username or t_uname
+            except Exception:
+                pass
+
+            t_name = t_name or f"User {t_id}"
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            if subname == "exadd":
+                cur_rec = await get_profile_exemption_cached(chat_id, t_id)
+                mode = EXEMPT_DEFAULT_TYPE.get((user_id, chat_id), "both")
+                fb = bool(cur_rec.get("exempt_bio_links", False)) or (mode in ("both", "bio"))
+                fc = bool(cur_rec.get("exempt_connected_channel", False)) or (mode in ("both", "channel"))
+                rec = {
+                    "chat_id": chat_id,
+                    "user_id": t_id,
+                    "exempt_bio_links": fb,
+                    "exempt_connected_channel": fc,
+                    "granted_by": user_id,
+                    "username": t_uname,
+                    "user_name": t_name,
+                    "created_at": cur_rec.get("created_at") or now_iso,
+                    "updated_at": now_iso,
+                }
+                PROFILE_EXEMPTIONS_CACHE[chat_id][t_id] = rec
+                DatabaseService.upsert_profile_exemption_background(rec)
+                text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=user_id)
+                kb = generate_exemptmembers_keyboard(chat_id, is_dm=True, page=0, viewer_id=user_id)
+                await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+                return
+
+            # authadd: verify target is currently a Telegram administrator
+            AUTH_SERVICE.invalidate_admin_cache(chat_id, t_id)
+            role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, t_id)
+            if role == "owner":
+                await message.answer("👑 That user is already the Group Owner.")
+                return
+            if role not in ("anon_admin", "tg_admin"):
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, "authadd")
+                await message.answer(
+                    "❌ <b>Target user must be an active Telegram administrator in this group.</b>\n"
+                    "Promote them in Telegram first, then try again or /cancel.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            if t_id not in AUTHORIZED_ADMINS_CACHE.get(chat_id, {}):
+                rec = {
+                    "chat_id": chat_id,
+                    "user_id": t_id,
+                    "can_delegate": False,
+                    "granted_by": user_id,
+                    "username": t_uname,
+                    "user_name": t_name,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                }
+                AUTHORIZED_ADMINS_CACHE[chat_id][t_id] = rec
+                DatabaseService.upsert_authorized_admin_background(rec)
+                DatabaseService.log_moderation_background(chat_id, user_id, t_id, "addadmin", reason="Added via DM settings")
+            text = format_authadmins_text(chat_title, s, chat_id=chat_id, page=0)
+            kb = generate_authadmins_keyboard(chat_id, is_dm=True, page=0)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
         # Mention-All: Mention With Message (with Confirmation Card)
         if subname == "ma_msg":
             if not custom_text:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ma_msg")
                 await message.answer("⚠️ Announcement text cannot be empty. Send your message or /cancel to abort.")
                 return
-            draft_text = message.html_text if getattr(message, "entities", None) else custom_text
+            msg_entities = getattr(message, "entities", None)
+            tl_entities = convert_aiogram_entities_to_telethon(msg_entities) if msg_entities else None
             token = str(uuid.uuid4())[:8]
             PENDING_MENTION_CONFIRM[token] = {
                 "admin_id": user_id,
                 "chat_id": chat_id,
-                "raw_text": draft_text,
+                "raw_text": custom_text,
+                "tl_entities": tl_entities,
                 "created_at": time.time(),
             }
             preview_status = "🟢 Enabled" if s.get("mention_link_preview", True) else "⚪ Disabled"
@@ -7350,7 +8289,7 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
     # 2. Handle PENDING_CUSTOM_WARN
     if user_id in PENDING_CUSTOM_WARN:
         chat_id = PENDING_CUSTOM_WARN.pop(user_id)
-        if not await check_can_setup_bot(bot, chat_id, user_id):
+        if not await check_can_setup_bot(bot, chat_id, user_id, is_dm=True):
             await message.answer("❌ You are no longer authorized to manage settings for this group.")
             return
 
@@ -7656,7 +8595,10 @@ async def handle_help(message: Message, bot: Bot) -> None:
         "• <code>/show [reason]</code> - (Reply only) Forward report to admins in PM\n"
         "• <code>/addexcept</code> - Designate admin to receive confidential reports\n"
         "• <code>/remexcept</code> - Remove admin from report recipients\n"
-        "• <code>/excepted</code> - List currently configured Excepted Admins\n\n"
+        "• <code>/excepted</code> - List currently configured Excepted Admins\n"
+        "• <code>/free</code>, <code>/freebio</code>, <code>/freechannel</code> - Exempt member from profile checks\n"
+        "• <code>/unfree</code>, <code>/unfreebio</code>, <code>/unfreechannel</code>, <code>/freelist</code> - Manage profile exemptions\n"
+        "• <code>/addadmin</code>, <code>/remadmin</code>, <code>/adminlist</code> - Manage group Authorized Admins\n\n"
         f"<i>Engine loop: <code>{LOOP_ENGINE}</code> | Sub-second latency active.</i>"
     )
 
@@ -8246,6 +9188,357 @@ async def handle_list_excepted_admins(message: Message, bot: Bot) -> None:
 
 
 # ------------------------------------------------------------------------------
+# 10. Member Profile Exemptions (/free*, /unfree*, /freelist)
+# ------------------------------------------------------------------------------
+async def _resolve_target_details_for_admin_ops(
+    message: Message,
+    command: Optional[CommandObject],
+    bot: Bot,
+) -> Tuple[Optional[int], str, Optional[str]]:
+    """Resolves target user ID, full_name, and optional username via reply, @username, or ID."""
+    target_id, target_name, _ = await resolve_target(message, command, bot=bot)
+    target_username: Optional[str] = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        r_u = message.reply_to_message.from_user
+        if r_u.id == target_id:
+            target_username = r_u.username
+            target_name = r_u.full_name or target_name
+    elif command and command.args:
+        tok = command.args.strip().split()[0]
+        if tok.startswith("@"):
+            target_username = tok.lstrip("@").lower()
+    if target_id and bot:
+        try:
+            cm = await bot.get_chat_member(chat_id=message.chat.id, user_id=target_id)
+            if cm and cm.user:
+                target_username = cm.user.username or target_username
+                target_name = cm.user.full_name or target_name
+        except Exception:
+            pass
+    return target_id, (target_name or f"User {target_id}"), target_username
+
+
+@router.message(Command("free", "freebio", "freechannel", "unfree", "unfreebio", "unfreechannel"))
+async def handle_profile_exemption_commands(message: Message, command: CommandObject, bot: Bot) -> None:
+    await wipe_trigger(message)
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.answer("❌ Profile exemption commands can only be used inside a group.")
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(
+            message,
+            "❌ Only the Group Owner, Verified Anonymous Admins, or Authorized Admins can manage profile exemptions.",
+        )
+        return
+
+    target_id, target_name, target_username = await _resolve_target_details_for_admin_ops(message, command, bot)
+    cmd_name = (command.command or "free").lower() if command else "free"
+    if not target_id:
+        await send_ephemeral(
+            message,
+            f"⚠️ <b>Usage:</b> Reply to a member's message or specify <code>@username</code> / user ID:\n"
+            f"<code>/{cmd_name} @username</code>",
+        )
+        return
+
+    cur = await get_profile_exemption_cached(chat_id, target_id)
+    free_bio = bool(cur.get("exempt_bio_links", cur.get("free_bio", False)))
+    free_channel = bool(cur.get("exempt_connected_channel", cur.get("free_channel", False)))
+
+    if cmd_name == "free":
+        free_bio = True
+        free_channel = True
+    elif cmd_name == "freebio":
+        free_bio = True
+    elif cmd_name == "freechannel":
+        free_channel = True
+    elif cmd_name == "unfree":
+        free_bio = False
+        free_channel = False
+    elif cmd_name == "unfreebio":
+        free_bio = False
+    elif cmd_name == "unfreechannel":
+        free_channel = False
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    granted_by = user_id if (user_id and user_id != 1087968824) else None
+
+    if not free_bio and not free_channel:
+        PROFILE_EXEMPTIONS_CACHE[chat_id].pop(target_id, None)
+        DatabaseService.delete_profile_exemption_background(chat_id, target_id)
+    else:
+        record = {
+            "chat_id": chat_id,
+            "user_id": target_id,
+            "exempt_bio_links": free_bio,
+            "exempt_connected_channel": free_channel,
+            "granted_by": granted_by,
+            "username": target_username,
+            "user_name": target_name,
+            "created_at": cur.get("created_at") or now_iso,
+            "updated_at": now_iso,
+        }
+        PROFILE_EXEMPTIONS_CACHE[chat_id][target_id] = record
+        DatabaseService.upsert_profile_exemption_background(record)
+
+    DatabaseService.log_moderation_background(
+        chat_id,
+        user_id,
+        target_id,
+        cmd_name,
+        reason=f"bio={free_bio}, channel={free_channel}",
+    )
+
+    mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name)}</a>"
+    if not free_bio and not free_channel:
+        await send_ephemeral(
+            message,
+            f"🔓 <b>Profile Exemption Removed</b>\n"
+            f"👤 <b>Member:</b> {mention} (<code>{target_id}</code>)\n"
+            f"ℹ️ Configured group profile checks now apply again.",
+            delay=6,
+        )
+    else:
+        scopes = []
+        if free_bio:
+            scopes.append("Bio Links")
+        if free_channel:
+            scopes.append("Connected Channel")
+        await send_ephemeral(
+            message,
+            f"🛡️ <b>Profile Exemption Updated</b>\n"
+            f"👤 <b>Member:</b> {mention} (<code>{target_id}</code>)\n"
+            f"✅ <b>Exempted From:</b> {', '.join(scopes)}\n"
+            f"<i>Unrelated moderation rules (spam, flood, words, chat links) remain active.</i>",
+            delay=6,
+        )
+
+
+@router.message(Command("freelist"))
+async def handle_freelist_command(message: Message, bot: Bot) -> None:
+    await wipe_trigger(message)
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(message, "❌ Only authorized administrators can view exempted members.")
+        return
+
+    if MongoDBManager.is_connected() and chat_id not in _HYDRATED_EXEMPTION_CHATS:
+        try:
+            docs = await DatabaseService.hydrate_profile_exemptions()
+            for uid_k, rec in docs.get(chat_id, {}).items():
+                PROFILE_EXEMPTIONS_CACHE[chat_id][uid_k] = rec
+            _HYDRATED_EXEMPTION_CHATS.add(chat_id)
+        except Exception:
+            pass
+
+    exempted = {
+        uid: rec
+        for uid, rec in PROFILE_EXEMPTIONS_CACHE.get(chat_id, {}).items()
+        if rec.get("exempt_bio_links") or rec.get("exempt_connected_channel")
+    }
+    if not exempted:
+        await send_ephemeral(
+            message,
+            "👥 <b>Profile-Exempted Members:</b> <i>None in this group.</i>\n\n"
+            "👉 Use <code>/free</code>, <code>/freebio</code>, or <code>/freechannel</code>.",
+            delay=8,
+        )
+        return
+
+    lines = []
+    for uid, rec in list(exempted.items())[:25]:
+        name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
+        badges = []
+        if rec.get("exempt_bio_links"):
+            badges.append("Bio")
+        if rec.get("exempt_connected_channel"):
+            badges.append("Channel")
+        lines.append(f"• <a href='tg://user?id={uid}'>{name}</a> (<code>{uid}</code>) — <b>{' + '.join(badges)}</b>")
+    extra = f"\n<i>...and {len(exempted) - 25} more (view full paginated list in DM settings).</i>" if len(exempted) > 25 else ""
+    await send_ephemeral(
+        message,
+        f"🛡️ <b>Profile-Exempted Members ({len(exempted)}):</b>\n\n" + "\n".join(lines) + extra,
+        delay=12,
+    )
+
+
+# ------------------------------------------------------------------------------
+# 11. Group-Specific Authorized Administrators (/addadmin, /remadmin, /adminlist)
+# ------------------------------------------------------------------------------
+@router.message(Command("addadmin"))
+async def handle_addadmin_command(message: Message, command: CommandObject, bot: Bot) -> None:
+    await wipe_trigger(message)
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.answer("❌ <code>/addadmin</code> must be used inside a group.", parse_mode=ParseMode.HTML)
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+
+    if not await AUTH_SERVICE.can_manage_authorized_admins(
+        bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=False
+    ):
+        await send_ephemeral(
+            message,
+            "🔒 Only the Group Owner, Verified Anonymous Admins, or Authorized Admins with delegation permission can run <code>/addadmin</code>.",
+        )
+        return
+
+    target_id, target_name, target_username = await _resolve_target_details_for_admin_ops(message, command, bot)
+    if not target_id:
+        await send_ephemeral(
+            message,
+            "⚠️ <b>Usage:</b> Reply to an administrator's message or specify <code>/addadmin @username</code> / User ID.",
+        )
+        return
+
+    AUTH_SERVICE.invalidate_admin_cache(chat_id, target_id)
+    role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, target_id)
+    if role == "owner":
+        await send_ephemeral(message, "👑 That user is the Group Owner and already holds permanent full MANAGER authorization.")
+        return
+    if role not in ("anon_admin", "tg_admin"):
+        await send_ephemeral(
+            message,
+            "❌ <b>Denied:</b> Target user is not a current Telegram administrator in this group.\n"
+            "<i>/addadmin grants MANAGER settings access only and never promotes regular members.</i>",
+        )
+        return
+
+    if target_id in AUTHORIZED_ADMINS_CACHE.get(chat_id, {}):
+        await send_ephemeral(message, "ℹ️ That administrator is already in this group's Authorized MANAGER Admins list.")
+        return
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    granted_by = user_id if (user_id and user_id != 1087968824) else None
+    record = {
+        "chat_id": chat_id,
+        "user_id": target_id,
+        "can_delegate": False,
+        "granted_by": granted_by,
+        "username": target_username,
+        "user_name": target_name,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+    }
+    AUTHORIZED_ADMINS_CACHE[chat_id][target_id] = record
+    DatabaseService.upsert_authorized_admin_background(record)
+    DatabaseService.log_moderation_background(chat_id, user_id, target_id, "addadmin", reason="MANAGER authorized admin")
+
+    mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name)}</a>"
+    await send_ephemeral(
+        message,
+        f"🔐 <b>Authorized MANAGER Admin Added</b>\n"
+        f"👤 <b>Admin:</b> {mention} (<code>{target_id}</code>)\n"
+        f"ℹ️ Can now configure group & DM MANAGER settings and member profile exemptions.\n"
+        f"<i>Telegram chat admin rights remain unchanged.</i>",
+        delay=8,
+    )
+
+
+@router.message(Command("remadmin"))
+async def handle_remadmin_command(message: Message, command: CommandObject, bot: Bot) -> None:
+    await wipe_trigger(message)
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        await message.answer("❌ <code>/remadmin</code> must be used inside a group.", parse_mode=ParseMode.HTML)
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+
+    if not await AUTH_SERVICE.can_manage_authorized_admins(
+        bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=False
+    ):
+        await send_ephemeral(
+            message,
+            "🔒 Only the Group Owner, Verified Anonymous Admins, or Authorized Admins with delegation permission can run <code>/remadmin</code>.",
+        )
+        return
+
+    target_id, target_name, _ = await _resolve_target_details_for_admin_ops(message, command, bot)
+    if not target_id:
+        await send_ephemeral(
+            message,
+            "⚠️ <b>Usage:</b> Reply to an administrator's message or specify <code>/remadmin @username</code> / User ID.",
+        )
+        return
+
+    role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, target_id)
+    if role == "owner":
+        await send_ephemeral(message, "🔒 Cannot revoke the Group Owner's implicit authorization.")
+        return
+
+    existed = target_id in AUTHORIZED_ADMINS_CACHE.get(chat_id, {})
+    AUTH_SERVICE.revoke_authorized_admin_local_and_db(chat_id, target_id)
+    if not existed:
+        await send_ephemeral(message, "ℹ️ That user was not in this group's Authorized MANAGER Admins list.")
+        return
+
+    DatabaseService.log_moderation_background(chat_id, user_id, target_id, "remadmin", reason="MANAGER authorization revoked")
+    mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name)}</a>"
+    await send_ephemeral(
+        message,
+        f"🔓 <b>Authorized MANAGER Admin Revoked</b>\n"
+        f"👤 <b>User:</b> {mention} (<code>{target_id}</code>)\n"
+        f"<i>Telegram administrator status was not modified.</i>",
+        delay=8,
+    )
+
+
+@router.message(Command("adminlist"))
+async def handle_adminlist_command(message: Message, bot: Bot) -> None:
+    await wipe_trigger(message)
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(message, "❌ Only authorized administrators can view the Authorized Admins list.")
+        return
+
+    auth_map = dict(AUTHORIZED_ADMINS_CACHE.get(chat_id, {}))
+    valid_lines: List[str] = []
+    for uid, rec in auth_map.items():
+        role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, uid)
+        if role not in ("owner", "anon_admin", "tg_admin"):
+            AUTH_SERVICE.revoke_authorized_admin_local_and_db(chat_id, uid)
+            continue
+        name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
+        del_badge = " [Delegation]" if rec.get("can_delegate") else ""
+        valid_lines.append(f"• <a href='tg://user?id={uid}'>{name}</a> (<code>{uid}</code>){del_badge}")
+
+    if valid_lines:
+        body = "\n".join(valid_lines[:25])
+        extra = f"\n<i>...and {len(valid_lines) - 25} more in DM settings.</i>" if len(valid_lines) > 25 else ""
+        msg = (
+            f"🔐 <b>Authorized MANAGER Admins ({len(valid_lines)}):</b>\n"
+            f"<i>Plus Group Owner & Verified Anonymous Admins (implicit).</i>\n\n"
+            f"{body}{extra}"
+        )
+    else:
+        msg = (
+            "🔐 <b>Authorized MANAGER Admins:</b> <i>None explicitly added.</i>\n"
+            "<i>Currently only the Group Owner and Verified Anonymous Admins hold MANAGER setup access.</i>\n\n"
+            "👉 Add an administrator with <code>/addadmin @username</code> or by replying to their message."
+        )
+    await send_ephemeral(message, msg, delay=12)
+
+
+# ------------------------------------------------------------------------------
 # 9. Admin-Only Command Catalog Synchronization
 # ------------------------------------------------------------------------------
 async def setup_bot_commands(bot: Bot) -> None:
@@ -8301,6 +9594,14 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="addexcept", description="Designate admin to receive reports"),
         BotCommand(command="remexcept", description="Remove admin from report recipients"),
         BotCommand(command="excepted", description="List excepted report admins"),
+        BotCommand(command="free", description="Exempt member from profile checks"),
+        BotCommand(command="freebio", description="Exempt member from Bio Links check"),
+        BotCommand(command="freechannel", description="Exempt member from Connected Channel check"),
+        BotCommand(command="unfree", description="Remove profile-check exemptions"),
+        BotCommand(command="freelist", description="List profile-exempted members"),
+        BotCommand(command="addadmin", description="Authorize a Telegram admin for MANAGER"),
+        BotCommand(command="remadmin", description="Revoke MANAGER admin authorization"),
+        BotCommand(command="adminlist", description="List authorized MANAGER admins"),
         BotCommand(command="broadcast", description="Broadcast to accepted members"),
         BotCommand(command="members", description="Accepted members registry & controls"),
         BotCommand(command="start", description="Open group settings (Authorized admins only)"),
@@ -8490,10 +9791,11 @@ async def resource_optimizer_worker() -> None:
             now = time.monotonic()
             rss_mb = get_current_rss_mb()
 
-            # 1. Purge expired ADMIN_CACHE entries
+            # 1. Purge expired ADMIN_CACHE & PROFILE_INSPECTOR entries
             expired_admins = [k for k, v in list(ADMIN_CACHE.items()) if now - v[0] > ADMIN_CACHE_TTL]
             for k in expired_admins:
                 ADMIN_CACHE.pop(k, None)
+            PROFILE_INSPECTOR.prune_expired()
 
             # 2. Purge stale FLOOD_CACHE entries (>15s idle)
             empty_chats = []
@@ -8580,10 +9882,11 @@ async def resource_optimizer_worker() -> None:
                 for k in sorted_keys[8000:]:
                     ACCEPTED_MEMBERS_CACHE.pop(k, None)
 
-            # 5E. Clean stale _LAST_DM_SENT_TS entries (>300s)
+            # 5E. Clean stale _LAST_DM_SENT_TS entries (>300s) & prune idle Mention-All states
             stale_dm_keys = [k for k, ts in list(_LAST_DM_SENT_TS.items()) if now_ts - ts > 300]
             for k in stale_dm_keys:
                 _LAST_DM_SENT_TS.pop(k, None)
+            MENTION_MANAGER.prune_idle_states(max_entries=1000)
 
             # 6. HARD 500MB RAM CIRCUIT BREAKER TIER CHECKS:
             # NOTE: Never clear WARN_CACHE or CHAT_SETTINGS under memory pressure;
@@ -9412,6 +10715,9 @@ async def main() -> None:
         await DatabaseService.hydrate_settings_cache(CHAT_SETTINGS, CHAT_TITLES)
         await DatabaseService.hydrate_warn_cache(WARN_CACHE, WARN_TIMESTAMPS)
         await DatabaseService.hydrate_accepted_members_cache(ACCEPTED_MEMBERS_CACHE)
+        await DatabaseService.hydrate_profile_exemptions(PROFILE_EXEMPTIONS_CACHE)
+        _HYDRATED_EXEMPTION_CHATS.update(PROFILE_EXEMPTIONS_CACHE.keys())
+        await DatabaseService.hydrate_authorized_admins(AUTHORIZED_ADMINS_CACHE)
 
     # Initialize independent MTProto bot session & restore Mention-All schedules
     if MTPROTO_CLIENT.is_configured:
@@ -9442,7 +10748,7 @@ async def main() -> None:
         # Slashes outbound HTTP request headers by >90% to stay well under Render's 5GB limit (<50MB/mo).
         await dp.start_polling(
             bot,
-            allowed_updates=["message", "callback_query", "chat_join_request", "chat_member"],
+            allowed_updates=["message", "callback_query", "chat_join_request", "chat_member", "my_chat_member"],
             polling_timeout=50,
             handle_signals=True
         )

@@ -562,6 +562,72 @@ class TestMentionAllEngineAndScheduler(unittest.IsolatedAsyncioTestCase):
             await bot.handle_settings_callback(q_toggle, self.aiogram_bot)
         self.assertIn("Confirm Recurring Auto Mention Schedule", q_toggle.message.edit_text.await_args.args[0])
 
+    async def test_audit_fixes_floodwait_exhaustion_spam_bypass_and_session_fallback(self):
+        # 1. FloodWait exhaustion must mark operation failed (never silently report success)
+        users = [make_tl_user(1000 + i, 2000 + i) for i in range(5)]
+        fake_mt = FakeMTProtoClient({self.chat_a: users})
+        def always_flood(*args, **kwargs):
+            raise errors.FloodWaitError(request=None, capture=1)
+        fake_mt.send_side_effect = always_flood
+
+        mgr = MentionAllManager(
+            mtproto=fake_mt,
+            settings_provider=lambda cid: bot.CHAT_SETTINGS[cid],
+            aiogram_bot_provider=lambda: self.aiogram_bot,
+            batch_interval_sec=0.01,
+        )
+        mgr._cancellable_sleep = AsyncMock()
+        await mgr.start_operation(self.chat_a, initiator_id=777, bypass_cooldown=True)
+        await mgr.get_state(self.chat_a).task
+        st = mgr.get_state(self.chat_a)
+        self.assertEqual(st.status, "failed")
+        self.assertEqual(st.mentioned_count, 0)
+        self.assertIn("floodwait", st.error_message.lower())
+
+        # 2. Unauthorized '@all https://spam.com' must still run through anti-spam interceptor
+        spam_msg = MagicMock()
+        spam_msg.chat.id = self.chat_a
+        spam_msg.chat.title = "Test Chat"
+        spam_msg.from_user = MagicMock(id=4444, is_bot=False, username="spammer", full_name="Spammer")
+        spam_msg.sender_chat = None
+        spam_msg.text = "@all https://spam.example.com"
+        spam_msg.caption = None
+        spam_msg.entities = []
+        spam_msg.reply_to_message = None
+
+        with patch.object(bot, "check_admin_rights", new=AsyncMock(return_value=False)), \
+             patch.object(bot, "message_media_and_link_interceptor", new=AsyncMock()) as spy_mod, \
+             patch.object(bot, "send_ephemeral", new=AsyncMock()):
+            await bot.handle_at_mention_all_text(spam_msg, self.aiogram_bot)
+            spy_mod.assert_awaited_once_with(spam_msg, self.aiogram_bot)
+
+        # 3. SQLite 'database is locked' during MTProto start falls back cleanly to MemorySession
+        client = MTProtoBotClient(bot_token="123:ABC", api_id=12345, api_hash="hash123")
+        fake_mem_tl = MagicMock()
+        fake_mem_tl.is_connected.return_value = True
+        fake_mem_tl.connect = AsyncMock()
+        fake_mem_tl.is_user_authorized = AsyncMock(return_value=True)
+        fake_mem_tl.get_me = AsyncMock(return_value=SimpleNamespace(id=123, bot=True, username="testbot"))
+
+        call_num = 0
+        def fake_tl_ctor(*args, **kwargs):
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                raise Exception("database is locked")
+            return fake_mem_tl
+
+        with patch("mention_all.mtproto_client.TelegramClient", side_effect=fake_tl_ctor):
+            ok = await client.start()
+        self.assertTrue(ok)
+        self.assertEqual(client.bot_id, 123)
+
+        # 4. Prune idle states cleanly bounds memory
+        for idx in range(5):
+            mgr._states[-1009000 - idx] = bot.MENTION_MANAGER.get_state(self.chat_a) or st
+        pruned = mgr.prune_idle_states(max_entries=2)
+        self.assertGreaterEqual(pruned, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

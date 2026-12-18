@@ -15,11 +15,13 @@ for _mod_name in ("pydantic.types", "pydantic", "pydantic.fields", "annotated_ty
 from .connection import MongoDBManager, get_db
 from .models import (
     AntiFloodSettings,
+    AuthorizedAdminModel,
     ChatSettingsModel,
     LinkRestrictionSettings,
     MediaRestrictionSettings,
     MentionScheduleModel,
     ModerationAuditLogModel,
+    ProfileExemptionModel,
     ReportRecordModel,
     UserWarningsModel,
     WarnSettings,
@@ -41,4 +43,6 @@ __all__ = [
     "ReportRecordModel",
     "AcceptedMemberModel",
     "MentionScheduleModel",
+    "ProfileExemptionModel",
+    "AuthorizedAdminModel",
 ]
