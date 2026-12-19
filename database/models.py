@@ -201,6 +201,7 @@ class ChatSettingsModel(BaseModel):
     connected_channel_msg_enabled: bool = Field(default=True, description="Send customizable group message after deleting Connected Channel violation")
     connected_channel_msg: str = Field(default="", description="Custom group message sent after Connected Channel violation delete")
     profile_msg_autodel: bool = Field(default=True, description="Auto-delete bot group message sent after profile violation deletion")
+    profile_msg_autodel_seconds: int = Field(default=5, ge=1, le=86400, description="Seconds before auto-deleting bot profile violation message")
 
     # Future-Proofing Extensibility Bags
     feature_flags: Dict[str, bool] = Field(
@@ -294,6 +295,7 @@ class ChatSettingsModel(BaseModel):
             "connected_channel_msg_enabled": getattr(self, "connected_channel_msg_enabled", True),
             "connected_channel_msg": str(getattr(self, "connected_channel_msg", "") or ""),
             "profile_msg_autodel": getattr(self, "profile_msg_autodel", True),
+            "profile_msg_autodel_seconds": max(1, min(86400, int(getattr(self, "profile_msg_autodel_seconds", 5) or 5))),
         })
         return data
 
@@ -412,6 +414,7 @@ class ChatSettingsModel(BaseModel):
             connected_channel_msg_enabled=bool(mem_dict.get("connected_channel_msg_enabled", True)),
             connected_channel_msg=str(mem_dict.get("connected_channel_msg", "") or ""),
             profile_msg_autodel=bool(mem_dict.get("profile_msg_autodel", True)),
+            profile_msg_autodel_seconds=max(1, min(86400, int(mem_dict.get("profile_msg_autodel_seconds", 5) or 5))),
             custom_attributes=custom_attrs,
         )
 

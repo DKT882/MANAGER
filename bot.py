@@ -198,6 +198,7 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "connected_channel_msg_enabled": True,
     "connected_channel_msg": "",
     "profile_msg_autodel": True,
+    "profile_msg_autodel_seconds": 5,
     # Admin reporting (@Admin)
     "admin_alert_enabled": True,
     "admin_alert_pm": True,
@@ -2193,7 +2194,8 @@ async def verify_member_profile_on_message(message: Message, bot: Bot) -> bool:
             if sent_msg is not None:
                 sent_custom_notice = True
                 if settings.get("profile_msg_autodel", True):
-                    asyncio.create_task(_delayed_delete(sent_msg, 5))
+                    autodel_sec = max(1, min(86400, int(settings.get("profile_msg_autodel_seconds", 5) or 5)))
+                    asyncio.create_task(_delayed_delete(sent_msg, autodel_sec))
 
     if not sent_custom_notice and action in ("mute", "kick", "ban"):
         summary_parts = []
@@ -3578,16 +3580,26 @@ def generate_checks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
     av = "🟢 ON" if s.get("check_avatar") else "⚪ OFF"
     un = "🟢 ON" if s.get("check_username") else "⚪ OFF"
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🔗 Bio Links Check — {bio}", callback_data=f"{prefix}toggle:check_bio_links:{chat_id}:checks")],
-        [InlineKeyboardButton(text=f"📢 Connected Channel Check — {chan}", callback_data=f"{prefix}toggle:check_connected_channel:{chat_id}:checks")],
-        [InlineKeyboardButton(text=f"👤 Require Profile Avatar — {av}", callback_data=f"{prefix}toggle:check_avatar:{chat_id}:checks")],
-        [InlineKeyboardButton(text=f"📛 Require Username — {un}", callback_data=f"{prefix}toggle:check_username:{chat_id}:checks")],
-        [InlineKeyboardButton(text="⚖️ Bio Links Punishment", callback_data=f"{prefix}menu:biopunish:{chat_id}")],
-        [InlineKeyboardButton(text="⚖️ Connected Channel Punishment", callback_data=f"{prefix}menu:chanpunish:{chat_id}")],
-        [InlineKeyboardButton(text="🛡️ Administrator Exemptions", callback_data=f"{prefix}menu:adminexempt:{chat_id}")],
-        [InlineKeyboardButton(text="👥 Exempted Members", callback_data=f"{prefix}menu:exemptmembers:{chat_id}")],
-        [InlineKeyboardButton(text="🔐 Authorized Administrators", callback_data=f"{prefix}menu:authadmins:{chat_id}")],
-        [InlineKeyboardButton(text="💬 Auto Reply Messages", callback_data=f"{prefix}menu:profmsgs:{chat_id}")],
+        [
+            InlineKeyboardButton(text=f"🔗 Bio Links: {bio}", callback_data=f"{prefix}toggle:check_bio_links:{chat_id}:checks"),
+            InlineKeyboardButton(text=f"📢 Channel: {chan}", callback_data=f"{prefix}toggle:check_connected_channel:{chat_id}:checks"),
+        ],
+        [
+            InlineKeyboardButton(text=f"👤 Avatar: {av}", callback_data=f"{prefix}toggle:check_avatar:{chat_id}:checks"),
+            InlineKeyboardButton(text=f"📛 Username: {un}", callback_data=f"{prefix}toggle:check_username:{chat_id}:checks"),
+        ],
+        [
+            InlineKeyboardButton(text="⚖️ Bio Punish", callback_data=f"{prefix}menu:biopunish:{chat_id}"),
+            InlineKeyboardButton(text="⚖️ Channel Punish", callback_data=f"{prefix}menu:chanpunish:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🛡️ Admin Exempt", callback_data=f"{prefix}menu:adminexempt:{chat_id}"),
+            InlineKeyboardButton(text="👥 Exempted", callback_data=f"{prefix}menu:exemptmembers:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔐 Auth Admins", callback_data=f"{prefix}menu:authadmins:{chat_id}"),
+            InlineKeyboardButton(text="💬 Auto Reply Msg", callback_data=f"{prefix}menu:profmsgs:{chat_id}"),
+        ],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")],
     ])
 
@@ -3595,7 +3607,8 @@ def generate_checks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
 def format_profmsgs_text(chat_title: str, s: Dict[str, Any]) -> str:
     bio_on = "🟢 ON" if s.get("bio_links_msg_enabled", True) else "⚪ OFF"
     chan_on = "🟢 ON" if s.get("connected_channel_msg_enabled", True) else "⚪ OFF"
-    autodel_on = "🟢 ON (5s)" if s.get("profile_msg_autodel", True) else "⚪ OFF (Keep)"
+    autodel_sec = max(1, min(86400, int(s.get("profile_msg_autodel_seconds", 5) or 5)))
+    autodel_on = f"🟢 ON — Delete ({autodel_sec}s)" if s.get("profile_msg_autodel", True) else "⚪ OFF — Not Delete"
     bio_tpl = (s.get("bio_links_msg") or "").strip() or DEFAULT_BIO_LINK_DELETE_MSG
     chan_tpl = (s.get("connected_channel_msg") or "").strip() or DEFAULT_CONN_CHANNEL_DELETE_MSG
     bio_prev = html.escape(bio_tpl[:120] + ("..." if len(bio_tpl) > 120 else ""))
@@ -3619,7 +3632,8 @@ def generate_profmsgs_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeybo
     s = CHAT_SETTINGS[chat_id]
     bio_lbl = "🟢 ON" if s.get("bio_links_msg_enabled", True) else "⚪ OFF"
     chan_lbl = "🟢 ON" if s.get("connected_channel_msg_enabled", True) else "⚪ OFF"
-    autodel_lbl = "🟢 ON" if s.get("profile_msg_autodel", True) else "⚪ OFF"
+    autodel_sec = max(1, min(86400, int(s.get("profile_msg_autodel_seconds", 5) or 5)))
+    autodel_btn = f"🗑️ ON (Delete • {autodel_sec}s)" if s.get("profile_msg_autodel", True) else "🗑️ OFF (Not Delete)"
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text=f"🔗 Bio Link Msg: {bio_lbl}", callback_data=f"{prefix}pmtog:bio:{chat_id}"),
@@ -3629,7 +3643,10 @@ def generate_profmsgs_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeybo
             InlineKeyboardButton(text=f"📢 Bio Channel Msg: {chan_lbl}", callback_data=f"{prefix}pmtog:chan:{chat_id}"),
             InlineKeyboardButton(text="✍️ Set Channel Msg", callback_data=f"{prefix}cust:profmsg_chan:{chat_id}"),
         ],
-        [InlineKeyboardButton(text=f"🗑️ Auto Delete Bot Msg: {autodel_lbl}", callback_data=f"{prefix}pmtog:autodel:{chat_id}")],
+        [
+            InlineKeyboardButton(text=autodel_btn, callback_data=f"{prefix}pmtog:autodel:{chat_id}"),
+            InlineKeyboardButton(text=f"⏱️ Set Time: {autodel_sec}s", callback_data=f"{prefix}cust:profmsg_time:{chat_id}"),
+        ],
         [
             InlineKeyboardButton(text="🔄 Reset Bio Msg", callback_data=f"{prefix}pmrst:bio:{chat_id}"),
             InlineKeyboardButton(text="🔄 Reset Channel Msg", callback_data=f"{prefix}pmrst:chan:{chat_id}"),
@@ -6961,7 +6978,11 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
-        await query.answer(f"{lbl}: {'ON' if s[field_key] else 'OFF'}")
+        if key == "autodel":
+            state_lbl = "ON (Delete)" if s[field_key] else "OFF (Not Delete)"
+            await query.answer(f"{lbl}: {state_lbl}")
+        else:
+            await query.answer(f"{lbl}: {'ON' if s[field_key] else 'OFF'}")
         return
 
     if action == "pmrst":
@@ -7084,6 +7105,19 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
                     f"<i>Send <code>reset</code> to restore default, or /cancel to abort.</i>",
                 )
                 await query.answer("Send custom message in PM...")
+                return
+            if subname == "profmsg_time":
+                cur_sec = max(1, min(86400, int(CHAT_SETTINGS[chat_id].get("profile_msg_autodel_seconds", 5) or 5)))
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
+                    f"⏱️ <b>Set Auto Delete Time (Seconds)</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n"
+                    f"<b>Current Time:</b> <code>{cur_sec}s</code>\n\n"
+                    f"Send the number of seconds (e.g. <code>5</code>, <code>10</code>, <code>30</code>, <code>60</code>) before the bot auto-deletes its group notice.\n"
+                    f"<i>Allowed: 1–86400 seconds. Send <code>reset</code> for 5s, or /cancel to abort.</i>",
+                )
+                await query.answer("Send time in seconds in PM...")
                 return
             if subname in ("biopunish_dur", "chanpunish_dur"):
                 lbl = "Bio Links Punishment" if subname == "biopunish_dur" else "Connected Channel Punishment"
@@ -8035,7 +8069,7 @@ async def handle_dm_cancel_input(message: Message, bot: Bot) -> None:
         elif subname in ("ms_dur", "ms_msg"):
             back_data = f"dm:menu:mentionsched:{chat_id}"
             back_label = "⏰ Return to Auto Mention Schedule"
-        elif subname in ("profmsg_bio", "profmsg_chan"):
+        elif subname in ("profmsg_bio", "profmsg_chan", "profmsg_time"):
             back_data = f"dm:menu:profmsgs:{chat_id}"
             back_label = "💬 Return to Violation Reply Messages"
         else:
@@ -8198,6 +8232,29 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             else:
                 s[msg_key] = custom_text
                 s[en_key] = True
+            DatabaseService.save_settings_background(chat_id, chat_title, s)
+            text, kb = render_submenu("profmsgs", chat_title, s, chat_id, True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Profile Violation Reply Messages: Auto-Delete Delay (seconds)
+        if subname == "profmsg_time":
+            raw_t = custom_text.strip().lower()
+            if raw_t in ("reset", "default"):
+                sec_val = 5
+            else:
+                m_sec = re.fullmatch(r"(\d+)\s*(?:s|sec|secs|second|seconds)?", raw_t)
+                sec_val = int(m_sec.group(1)) if m_sec else None
+            if sec_val is None or sec_val < 1 or sec_val > 86400:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
+                    "❌ <b>Invalid time!</b> Send a number of seconds between <code>1</code> and <code>86400</code> (e.g. <code>5</code>, <code>15</code>, <code>30s</code>), <code>reset</code>, or /cancel.",
+                )
+                return
+            s["profile_msg_autodel_seconds"] = sec_val
+            s["profile_msg_autodel"] = True
             DatabaseService.save_settings_background(chat_id, chat_title, s)
             text, kb = render_submenu("profmsgs", chat_title, s, chat_id, True)
             await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
