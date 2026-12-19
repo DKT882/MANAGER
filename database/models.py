@@ -520,6 +520,7 @@ class ProfileExemptionModel(BaseModel):
 
     chat_id: int = Field(..., description="Group Telegram chat ID")
     user_id: int = Field(..., description="Exempted member Telegram user ID")
+    exempt_media: bool = Field(default=False, description="Exempt from media/sticker/image/video/doc/audio/voice filters (/free)")
     exempt_bio_links: bool = Field(default=False, description="Exempt from Bio Links check in this group")
     exempt_connected_channel: bool = Field(default=False, description="Exempt from Connected Channel check in this group")
     user_name: str = Field(default="", description="Cached display name for admin UI/lists")

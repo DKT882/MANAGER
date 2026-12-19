@@ -338,10 +338,16 @@ PENDING_MENTION_CONFIRM: Dict[str, Dict[str, Any]] = {}
 LAST_DM_SETTINGS_MSG: Dict[int, int] = {}
 
 
-async def send_or_replace_dm_settings(bot: Bot, user_id: int, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> types.Message:
+async def send_or_replace_dm_settings(
+    bot: Bot,
+    user_id: int,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    disable_web_page_preview: bool = True,
+) -> types.Message:
     """
-    Deletes the previous active settings message in private DM (if any) before
-    sending the updated settings card to guarantee a clean, clutter-free private chat.
+    Deletes the bot's own previous active message in private DM (never deleting the
+    admin's command/message) before sending the updated response, keeping DM clean.
     """
     old_mid = LAST_DM_SETTINGS_MSG.pop(user_id, None)
     if old_mid:
@@ -355,9 +361,10 @@ async def send_or_replace_dm_settings(bot: Bot, user_id: int, text: str, reply_m
         text=text,
         reply_markup=reply_markup,
         parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True
+        disable_web_page_preview=disable_web_page_preview,
     )
-    LAST_DM_SETTINGS_MSG[user_id] = msg.message_id
+    if msg is not None and getattr(msg, "message_id", None):
+        LAST_DM_SETTINGS_MSG[user_id] = msg.message_id
     return msg
 
 # CHAT_TITLES: chat_id -> cached group title (eliminates redundant getChat roundtrips)
@@ -1973,7 +1980,7 @@ async def get_profile_exemption_cached(chat_id: int, user_id: int) -> Dict[str, 
                 return doc
         except Exception:
             pass
-    return {"exempt_bio_links": False, "exempt_connected_channel": False}
+    return {"exempt_media": False, "exempt_bio_links": False, "exempt_connected_channel": False}
 
 
 async def verify_member_profile_on_message(message: Message, bot: Bot) -> bool:
@@ -2235,12 +2242,21 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
             await wipe_trigger(message)
             return
 
-    # 4. Anti-Spam: Forwarding & Quote checks
-    if not is_admin and settings.get("antispam_enabled", True):
-        if settings.get("block_forwarding") and (message.forward_origin or message.forward_from or message.forward_from_chat):
+    # 4. Forwarded Message Block (only Owner, Added Admins & Anonymous Admins bypass) & Quote check
+    if settings.get("block_forwarding") and (
+        message.forward_origin
+        or message.forward_from
+        or message.forward_from_chat
+        or getattr(message, "forward_sender_name", None)
+        or getattr(message, "forward_date", None)
+    ):
+        sender_chat_id = message.sender_chat.id if message.sender_chat else None
+        if not await check_can_setup_bot(bot, chat_id, user.id, sender_chat_id):
             METRICS["violations_handled"] += 1
             await wipe_trigger(message)
             return
+
+    if not is_admin and settings.get("antispam_enabled", True):
         if settings.get("block_quote") and message.quote:
             METRICS["violations_handled"] += 1
             await wipe_trigger(message)
@@ -2299,6 +2315,12 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
             media_violation = True
         elif settings.get("block_video") and message.video:
             media_violation = True
+
+        if media_violation:
+            # Check RAM exemption cache only when a media filter actually triggered
+            ex_media = await get_profile_exemption_cached(chat_id, user.id)
+            if ex_media.get("exempt_media"):
+                media_violation = False
 
         if media_violation:
             METRICS["violations_handled"] += 1
@@ -3608,7 +3630,7 @@ def _get_filtered_exempted_items(chat_id: int, viewer_id: int = 0) -> Tuple[List
     items = [
         (uid, rec)
         for uid, rec in raw_map.items()
-        if rec.get("exempt_bio_links") or rec.get("exempt_connected_channel")
+        if rec.get("exempt_media") or rec.get("exempt_bio_links") or rec.get("exempt_connected_channel")
     ]
     items.sort(key=lambda kv: str(kv[1].get("user_name") or kv[1].get("full_name") or kv[0]).lower())
     query_str = EXEMPT_SEARCH_FILTERS.get((viewer_id, chat_id), "").strip().lower()
@@ -3626,7 +3648,7 @@ def _get_filtered_exempted_items(chat_id: int, viewer_id: int = 0) -> Tuple[List
 def format_exemptmembers_text(chat_title: str, s: Dict[str, Any], chat_id: int, page: int = 0, viewer_id: int = 0) -> str:
     items, query_str = _get_filtered_exempted_items(chat_id, viewer_id)
     ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "both")
-    type_labels = {"both": "Both (Bio + Channel)", "bio": "Bio Links Only", "channel": "Connected Channel Only"}
+    type_labels = {"both": "Bio + Channel", "bio": "Bio + Channel", "media": "Media Only", "channel": "Connected Channel Only"}
     page_size = 5
     total_pages = max(1, (len(items) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
@@ -3638,6 +3660,8 @@ def format_exemptmembers_text(chat_title: str, s: Dict[str, Any], chat_id: int, 
         name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
         uname = f" (@{html.escape(rec['username'])})" if rec.get("username") else ""
         badges = []
+        if rec.get("exempt_media"):
+            badges.append("Media")
         if rec.get("exempt_bio_links"):
             badges.append("Bio")
         if rec.get("exempt_connected_channel"):
@@ -3682,7 +3706,14 @@ def generate_exemptmembers_keyboard(chat_id: int, is_dm: bool = False, page: int
 
     for uid, rec in chunk:
         name = str(rec.get("user_name") or rec.get("full_name") or f"User {uid}")[:18]
-        mode_lbl = "Both" if (rec.get("exempt_bio_links") and rec.get("exempt_connected_channel")) else ("Bio" if rec.get("exempt_bio_links") else "Chan")
+        parts_lbl = []
+        if rec.get("exempt_media"):
+            parts_lbl.append("Media")
+        if rec.get("exempt_bio_links"):
+            parts_lbl.append("Bio")
+        if rec.get("exempt_connected_channel"):
+            parts_lbl.append("Chan")
+        mode_lbl = "+".join(parts_lbl) or "Exempt"
         rows.append([
             InlineKeyboardButton(text=f"🔁 {name} ({mode_lbl})", callback_data=f"{prefix}exmemtype:{chat_id}:{uid}:{page}"),
             InlineKeyboardButton(text="🗑️ Remove", callback_data=f"{prefix}exrem:{chat_id}:{uid}:{page}"),
@@ -5126,21 +5157,25 @@ def format_flood_text(chat_title: str, s: Dict[str, Any]) -> str:
 
 
 def generate_links_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
     s = CHAT_SETTINGS[chat_id]
     def badge(b: bool) -> str:
         return "❌ Blocked" if b else "✅ Allowed"
     l_action = s.get("link_action", "delete").upper()
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text=f"✉️ Member Links: {badge(s.get('block_links'))}", callback_data=f"set:links_member:{chat_id}"),
-            InlineKeyboardButton(text=f"👮 Admin Links: {badge(s.get('admin_links_block'))}", callback_data=f"set:links_admin:{chat_id}"),
+            InlineKeyboardButton(text=f"✉️ Member Links: {badge(s.get('block_links'))}", callback_data=f"{prefix}links_member:{chat_id}"),
+            InlineKeyboardButton(text=f"👮 Admin Links: {badge(s.get('admin_links_block'))}", callback_data=f"{prefix}links_admin:{chat_id}"),
         ],
         [
-            InlineKeyboardButton(text=f"📢 Channel Links: {badge(s.get('block_channel_links'))}", callback_data=f"set:links_channels:{chat_id}"),
-            InlineKeyboardButton(text=f"🔨 Action: {l_action}", callback_data=f"set:links_action:{chat_id}"),
+            InlineKeyboardButton(text=f"📢 Channel Links: {badge(s.get('block_channel_links'))}", callback_data=f"{prefix}links_channels:{chat_id}"),
+            InlineKeyboardButton(text=f"📨 Forwarded: {badge(s.get('block_forwarding'))}", callback_data=f"{prefix}links_forwarded:{chat_id}"),
         ],
         [
-            InlineKeyboardButton(text="⬅️ Back to Settings", callback_data=f"set:menu:main:{chat_id}")
+            InlineKeyboardButton(text=f"🔨 Action: {l_action}", callback_data=f"{prefix}links_action:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="⬅️ Back to Settings", callback_data=f"{prefix}menu:main:{chat_id}")
         ]
     ])
 
@@ -5150,10 +5185,11 @@ def format_links_text(chat_title: str, s: Dict[str, Any]) -> str:
         return "<code>Blocked</code>" if b else "<i>Allowed</i>"
     return (
         f"🔗 <b>LINKS & INVITES CONFIGURATION</b>\n"
-        f"Group: <code>{chat_title}</code>\n\n"
+        f"Group: <code>{html.escape(chat_title)}</code>\n\n"
         f"• <b>Regular Member Links:</b> {badge(s.get('block_links'))}\n"
         f"• <b>Administrator Links:</b> {badge(s.get('admin_links_block'))}\n"
         f"• <b>Channel Mentions & Links:</b> {badge(s.get('block_channel_links'))}\n"
+        f"• <b>Forwarded Messages:</b> {badge(s.get('block_forwarding'))} <i>(Only Owner, Add-Admins &amp; Anon Admins can forward when blocked)</i>\n"
         f"• <b>Violation Action:</b> <code>{s.get('link_action', 'delete').upper()}</code> (DELETE ONLY or DELETE + WARN)\n\n"
         f"<i>Tap below to configure link interception rules:</i>"
     )
@@ -5611,6 +5647,8 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
 @router.callback_query(F.data == "dm:main_menu")
 async def handle_dm_main_menu(query: CallbackQuery, bot: Bot) -> None:
     """Returns to the Private DM Welcome Card from any submenu."""
+    if query.message and getattr(query, "from_user", None):
+        LAST_DM_SETTINGS_MSG[query.from_user.id] = query.message.message_id
     bot_user = await bot.get_me()
     welcome_text = (
         "👋 <b>Hello!</b>\n"
@@ -5765,6 +5803,8 @@ async def handle_dm_select_group(query: CallbackQuery, bot: Bot) -> None:
 @router.callback_query(F.data == "dm:info")
 async def handle_dm_info(query: CallbackQuery, bot: Bot) -> None:
     """Displays real-time bot information, runtime metrics, and protection capabilities."""
+    if query.message and getattr(query, "from_user", None):
+        LAST_DM_SETTINGS_MSG[query.from_user.id] = query.message.message_id
     uptime_sec = int(time.time() - BOT_START_TIME)
     active_groups_count = len([c for c in CHAT_SETTINGS.keys() if c < 0])
     info_text = (
@@ -5798,6 +5838,8 @@ async def handle_dm_info(query: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data == "dm:help")
 async def handle_dm_help_callback(query: CallbackQuery) -> None:
+    if query.message and getattr(query, "from_user", None):
+        LAST_DM_SETTINGS_MSG[query.from_user.id] = query.message.message_id
     help_text = (
         "📖 <b>Commands Guide & Help</b>\n\n"
         "⚡ <b>Available Admin Commands:</b>\n"
@@ -6392,8 +6434,9 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             )
             try:
                 await query.message.edit_text(prompt_text, reply_markup=prompt_kb, parse_mode=ParseMode.HTML)
+                LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
             except Exception:
-                await query.message.answer(prompt_text, reply_markup=prompt_kb, parse_mode=ParseMode.HTML)
+                await send_or_replace_dm_settings(bot, user_id, prompt_text, reply_markup=prompt_kb)
             await query.answer("Send text/link or tap Start Now...")
             return
 
@@ -6892,124 +6935,136 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
             if subname in ("biopunish_dur", "chanpunish_dur"):
                 lbl = "Bio Links Punishment" if subname == "biopunish_dur" else "Connected Channel Punishment"
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"⏱️ <b>Custom {lbl} Duration</b>\n\n"
                     f"Send duration such as <code>5m</code>, <code>30m</code>, <code>1h</code>, <code>24h</code>, <code>7d</code>, or <code>0</code> for Permanent.\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 await query.answer("Send custom duration in PM...")
                 return
             if subname == "exadd":
                 cur_mode = EXEMPT_DEFAULT_TYPE.get((user_id, chat_id), "both")
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"🛡️ <b>Add Profile Exemption ({cur_mode.title()})</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send the member's <b>User ID</b>, <b>@username</b>, or <b>forward a message</b> from them.\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 await query.answer("Send member ID or @username in PM...")
                 return
             if subname == "exsearch":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"🔎 <b>Search Exempted Members</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send part of a member's name, @username, or User ID (or send <code>clear</code> to reset).\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 await query.answer("Send search query in PM...")
                 return
             if subname == "authadd":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"🔐 <b>Add Authorized MANAGER Admin</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send the target Telegram administrator's <b>User ID</b>, <b>@username</b>, or <b>forward a message</b> from them.\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 await query.answer("Send admin ID or @username in PM...")
                 return
             if subname in ("msglength", "message_length", "length"):
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "📏 <b>Enter custom maximum message length:</b>\n\n"
                     "Please send an integer between <code>0</code> and <code>4096</code> characters.\n"
                     "• <code>0</code> = Unlimited (Disable limit)\n"
                     "• E.g. <code>1200</code> for 1,200 characters\n\n"
                     "<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Enter character limit in PM...")
                 return
             if subname in ("warndur", "warnexpiry"):
                 label = "Warn Penalty Duration" if subname == "warndur" else "Warn Auto-Expiry Duration"
                 zero_hint = "Permanent" if subname == "warndur" else "Never Expire"
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"⏱️ <b>Enter custom {label}:</b>\n\n"
                     f"Send duration such as <code>30m</code>, <code>6h</code>, <code>1d</code>, <code>1w</code>, <code>2mo</code>, or <code>2M</code>.\n"
                     f"• Units: <code>s</code>=secs, <code>m</code>=mins, <code>h</code>=hours, <code>d</code>=days, <code>w</code>=weeks, <code>mo</code>/<code>M</code>=months\n"
                     f"• Send <code>0</code> for {zero_hint}\n\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Enter custom duration in PM...")
                 return
             if subname == "admadd":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"👤 <b>Add Specific Admin Permissions</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send the target user's <b>User ID</b> (e.g. <code>123456789</code>), <b>@username</b>, or <b>forward a message</b> from them.\n\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Send target User ID or @username in PM...")
                 return
             if subname == "ma_msg":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"📝 <b>Mention With Message</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send your announcement text, links, multiline content, or HTML formatting now.\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Send announcement in PM...")
                 return
             if subname == "ma_emoji":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"😀 <b>Configure Custom Mention Emoji</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send the emoji you want to use for clickable mentions, or send <code>random</code> for varied emojis (default: <code>{_format_mention_emoji_display(DEFAULT_MENTION_EMOJI)}</code>).\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Send emoji in PM...")
                 return
             if subname == "ms_dur":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"⏱️ <b>Custom Auto-Mention Schedule Duration</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send duration such as <code>30m</code>, <code>90m</code>, <code>3h</code>, <code>6h 30m</code>, or <code>1d</code>.\n"
                     f"<i>Minimum: <code>1m</code> | Maximum: <code>365d</code> | Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Send custom duration in PM...")
                 return
             if subname == "ms_msg":
-                await query.message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"📝 <b>Scheduled Announcement Message</b>\n\n"
                     f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
                     f"Send the announcement text/links for scheduled runs, or send <code>clear</code> for emoji-only mentions.\n"
                     f"<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 await query.answer("Send scheduled announcement in PM...")
                 return
             nice_name = subname.replace("_", " ").title()
-            await query.message.answer(
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
                 f"✍️ <b>Please send your custom {nice_name} message now:</b>\n"
                 f"<i>Placeholders like {{mention}}, {{name}}, {{chat_title}}, {{id}} are supported.\nSend /cancel to abort.</i>",
-                parse_mode=ParseMode.HTML
             )
             await query.answer("Waiting for text...")
         else:
@@ -7030,11 +7085,12 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         target_count = sum(1 for m in ACCEPTED_MEMBERS_CACHE.values() if chat_id in m.get("chat_ids", [])) if scope == "chat" else len(ACCEPTED_MEMBERS_CACHE)
         PENDING_CUSTOM_INPUT[user_id] = (chat_id, f"broadcast:{scope}")
         scope_name = f"Group '{chat_title}'" if scope == "chat" else "All Global"
-        await query.message.answer(
+        await send_or_replace_dm_settings(
+            bot,
+            user_id,
             f"📢 <b>Broadcast to {scope_name} Accepted Members ({target_count} members)</b>\n\n"
             f"Please send the message you wish to broadcast now.\n"
             f"<i>HTML formatting tags (<b>bold</b>, <i>italic</i>, <code>code</code>, <a href='...'>link</a>) are supported.\nSend /cancel to abort.</i>",
-            parse_mode=ParseMode.HTML
         )
         await query.answer()
         return
@@ -7178,6 +7234,9 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     elif action == "links_channels":
         s["block_channel_links"] = not s.get("block_channel_links", False)
         await query.answer(f"Channel Links: {'Blocked' if s['block_channel_links'] else 'Allowed'}")
+    elif action == "links_forwarded":
+        s["block_forwarding"] = not s.get("block_forwarding", False)
+        await query.answer(f"Forwarded Messages: {'Blocked' if s['block_forwarding'] else 'Allowed'}")
     elif action == "links_action":
         s["link_action"] = "warn" if s.get("link_action", "delete") == "delete" else "delete"
         await query.answer(f"Link Action: {s['link_action'].upper()}")
@@ -7794,20 +7853,22 @@ async def handle_setlog(message: Message, command: CommandObject, bot: Bot) -> N
 # ==============================================================================
 
 @router.message(Command("cancel"), F.chat.type == ChatType.PRIVATE)
-async def handle_dm_cancel_input(message: Message) -> None:
-    """Cancels active custom text editing in private DM."""
+async def handle_dm_cancel_input(message: Message, bot: Bot) -> None:
+    """Cancels active custom text editing in private DM and replaces bot's previous message cleanly."""
     user_id = message.from_user.id if message.from_user else 0
     cancelled = False
 
     if user_id in PENDING_CUSTOM_WARN:
         chat_id = PENDING_CUSTOM_WARN.pop(user_id)
         cancelled = True
-        await message.answer(
+        await send_or_replace_dm_settings(
+            bot,
+            user_id,
             "❌ Custom warning message configuration cancelled.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="⚙️ Return to Warn Settings", callback_data=f"set:menu:warn:{chat_id}")],
                 [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
-            ])
+            ]),
         )
 
     if user_id in PENDING_CUSTOM_INPUT:
@@ -7825,16 +7886,18 @@ async def handle_dm_cancel_input(message: Message) -> None:
         else:
             back_data = f"set:menu:{subname}:{chat_id}" if subname != "main" else f"set:page:1:{chat_id}"
             back_label = f"⚙️ Return to {subname.capitalize()} Settings"
-        await message.answer(
+        await send_or_replace_dm_settings(
+            bot,
+            user_id,
             f"❌ Custom {subname} configuration cancelled.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text=back_label, callback_data=back_data)],
                 [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
-            ])
+            ]),
         )
 
     if not cancelled:
-        await message.answer("ℹ️ No active configuration to cancel.")
+        await send_or_replace_dm_settings(bot, user_id, "ℹ️ No active configuration to cancel.")
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, ~F.text.startswith("/"))
@@ -7858,13 +7921,13 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
         else:
             authorized = await check_can_setup_bot(bot, chat_id, user_id, is_dm=True)
         if not authorized:
-            await message.answer("❌ You are no longer authorized to manage settings for this group.")
+            await send_or_replace_dm_settings(bot, user_id, "❌ You are no longer authorized to manage settings for this group.")
             return
 
         custom_text = (message.text or "").strip()
         if subname != "admadd" and len(custom_text) > 2000:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
-            await message.answer("❌ Text too long (maximum 2000 characters). Please send a shorter text.")
+            await send_or_replace_dm_settings(bot, user_id, "❌ Text too long (maximum 2000 characters). Please send a shorter text.")
             return
 
         s = CHAT_SETTINGS[chat_id]
@@ -7929,12 +7992,13 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
 
             if not target_id or target_id <= 0:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, "admadd")
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Could not resolve target user.</b>\n\n"
                     "Please send a valid positive <b>User ID</b> (e.g. <code>123456789</code>), "
                     "a public <b>@username</b>, or <b>forward a message</b> from that user.\n\n"
                     "<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 return
 
@@ -7974,9 +8038,10 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             parsed_sec = parse_custom_duration_input(custom_text)
             if parsed_sec is None:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Invalid duration!</b> Send values like <code>5m</code>, <code>30m</code>, <code>1h</code>, <code>24h</code>, <code>7d</code>, or <code>0</code> for Permanent.",
-                    parse_mode=ParseMode.HTML,
                 )
                 return
             is_bio = subname == "biopunish_dur"
@@ -8031,9 +8096,10 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
 
             if not t_id or t_id <= 0:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Could not resolve target user.</b> Send a numeric User ID, @username, or forward a message from them.\n<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 return
 
@@ -8075,14 +8141,15 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             AUTH_SERVICE.invalidate_admin_cache(chat_id, t_id)
             role, _, _ = await AUTH_SERVICE.get_telegram_role(bot, chat_id, t_id)
             if role == "owner":
-                await message.answer("👑 That user is already the Group Owner.")
+                await send_or_replace_dm_settings(bot, user_id, "👑 That user is already the Group Owner.")
                 return
             if role not in ("anon_admin", "tg_admin"):
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, "authadd")
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Target user must be an active Telegram administrator in this group.</b>\n"
                     "Promote them in Telegram first, then try again or /cancel.",
-                    parse_mode=ParseMode.HTML,
                 )
                 return
             if t_id not in AUTHORIZED_ADMINS_CACHE.get(chat_id, {}):
@@ -8108,7 +8175,7 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
         if subname == "ma_msg":
             if not custom_text:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ma_msg")
-                await message.answer("⚠️ Announcement text cannot be empty. Send your message or /cancel to abort.")
+                await send_or_replace_dm_settings(bot, user_id, "⚠️ Announcement text cannot be empty. Send your message or /cancel to abort.")
                 return
             msg_entities = getattr(message, "entities", None)
             tl_entities = convert_aiogram_entities_to_telethon(msg_entities) if msg_entities else None
@@ -8127,7 +8194,9 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                     InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:ma_discard:{token}"),
                 ]
             ])
-            await message.answer(
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
                 f"📢 <b>Confirm Mention-All With Message</b>\n\n"
                 f"👥 <b>Target Group:</b> <code>{html.escape(chat_title)}</code>\n"
                 f"🔗 <b>Link Preview:</b> {preview_status}\n"
@@ -8138,7 +8207,6 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                 f"────────────────────────\n\n"
                 f"<i>Tap Confirm &amp; Start to begin mentioning members in batches of 10.</i>",
                 reply_markup=confirm_kb,
-                parse_mode=ParseMode.HTML,
                 disable_web_page_preview=not bool(s.get("mention_link_preview", True)),
             )
             return
@@ -8148,10 +8216,11 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             valid_emo = validate_mention_emoji(custom_text)
             if not valid_emo:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ma_emoji")
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Invalid emoji!</b> Please send a single emoji without spaces or links (e.g. <code>👊</code>, <code>🔔</code>, <code>🔥</code>).\n"
                     "<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 return
             s["mention_emoji"] = valid_emo
@@ -8165,11 +8234,12 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             parsed_sec = parse_mention_schedule_duration(custom_text)
             if parsed_sec is None:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, "ms_dur")
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Invalid schedule duration!</b>\n"
                     "Examples: <code>30m</code>, <code>90m</code>, <code>3h</code>, <code>6h 30m</code>, <code>1d</code>.\n"
                     "<i>Allowed range: 1 minute (<code>1m</code>) to 365 days (<code>365d</code>). Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML,
                 )
                 return
             sched = MENTION_SCHEDULER.get_schedule(chat_id)
@@ -8209,11 +8279,13 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                 scope_label = "All Global Managed Groups"
 
             if not target_ids:
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     f"⚠️ No accepted members found for {scope_label} to broadcast to.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [InlineKeyboardButton(text="👥 Members Management", callback_data=f"set:menu:members:{chat_id}") if chat_id != 0 else InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
-                    ])
+                    ]),
                 )
                 return
 
@@ -8233,7 +8305,9 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                  InlineKeyboardButton(text="❌ Cancel", callback_data=f"bcast_cancel:{token}")]
             ])
 
-            await message.answer(
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
                 f"📢 <b>Broadcast Confirmation Preview</b>\n\n"
                 f"🎯 <b>Target Audience:</b> {scope_label}\n"
                 f"👥 <b>Total Recipients:</b> <code>{len(target_ids)} members</code>\n\n"
@@ -8243,7 +8317,6 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                 f"────────────────────────\n\n"
                 f"⚠️ <i>Please confirm to dispatch this broadcast. It will be throttled at 25 msgs/sec.</i>",
                 reply_markup=confirm_kb,
-                parse_mode=ParseMode.HTML
             )
             return
 
@@ -8251,12 +8324,13 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             parsed_sec = parse_custom_duration_input(custom_text)
             if parsed_sec is None:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Invalid duration format!</b>\n"
                     "Please enter a duration between <code>30s</code> and <code>365d</code>, or <code>0</code> for Permanent/Never.\n"
                     "Examples: <code>15m</code>, <code>6h</code>, <code>1d</code>, <code>1w</code>, <code>2mo</code>, <code>2M</code>\n\n"
                     "<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 return
 
@@ -8277,13 +8351,14 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                 [InlineKeyboardButton(text=f"⚙️ Return to {title_txt}", callback_data=f"dm:menu:{subname}:{chat_id}")],
                 [InlineKeyboardButton(text="⚠️ Warn Settings", callback_data=f"dm:menu:warn:{chat_id}")]
             ])
-            await message.answer(
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
                 f"✅ <b>{title_txt} Updated!</b>\n\n"
                 f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n"
                 f"<b>Duration:</b> <code>{long_lbl}</code> (<code>{short_lbl}</code>){tip}\n\n"
                 f"<i>Your updated configuration is live immediately across the group.</i>",
                 reply_markup=kb,
-                parse_mode=ParseMode.HTML
             )
             return
 
@@ -8294,11 +8369,12 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                     raise ValueError()
             except ValueError:
                 PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
-                await message.answer(
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
                     "❌ <b>Invalid message length!</b>\n"
                     "Please enter an integer between <code>0</code> and <code>4096</code> (0 to disable limit).\n\n"
                     "<i>Send /cancel to abort.</i>",
-                    parse_mode=ParseMode.HTML
                 )
                 return
 
@@ -8309,13 +8385,14 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                 [InlineKeyboardButton(text="⚙️ Return to Message Length Settings", callback_data=f"set:menu:msglength:{chat_id}")],
                 [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
             ])
-            await message.answer(
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
                 f"✅ <b>Message Length Limit Updated!</b>\n\n"
                 f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n"
                 f"<b>Max Allowed Length:</b> <code>{lim_desc}</code>\n\n"
                 f"<i>Your updated configuration is live immediately across the group.</i>",
                 reply_markup=kb,
-                parse_mode=ParseMode.HTML
             )
             return
 
@@ -8349,14 +8426,15 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
         ])
 
-        await message.answer(
+        await send_or_replace_dm_settings(
+            bot,
+            user_id,
             f"✅ <b>Custom {label} Saved!</b>\n\n"
             f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
             f"<b>Preview:</b>\n\n"
             f"{html.escape(custom_text)}\n\n"
             f"<i>Your updated configuration is live immediately across the group.</i>",
             reply_markup=kb,
-            parse_mode=ParseMode.HTML
         )
         return
 
@@ -8364,13 +8442,13 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
     if user_id in PENDING_CUSTOM_WARN:
         chat_id = PENDING_CUSTOM_WARN.pop(user_id)
         if not await check_can_setup_bot(bot, chat_id, user_id, is_dm=True):
-            await message.answer("❌ You are no longer authorized to manage settings for this group.")
+            await send_or_replace_dm_settings(bot, user_id, "❌ You are no longer authorized to manage settings for this group.")
             return
 
         custom_text = message.text.strip()
         if len(custom_text) > 1000:
             PENDING_CUSTOM_WARN[user_id] = chat_id
-            await message.answer("❌ Message template too long (maximum 1000 characters). Please send a shorter template.")
+            await send_or_replace_dm_settings(bot, user_id, "❌ Message template too long (maximum 1000 characters). Please send a shorter template.")
             return
 
         s = CHAT_SETTINGS[chat_id]
@@ -8386,16 +8464,29 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
         ])
 
-        await message.answer(
+        await send_or_replace_dm_settings(
+            bot,
+            user_id,
             f"✅ <b>Custom Warning Message Saved!</b>\n\n"
             f"<b>Group:</b> <code>{chat_title}</code>\n\n"
             f"<b>Live Notice Preview:</b>\n\n"
             f"{preview}\n\n"
             f"<i>This custom message will now be used for all warning notices in {chat_title}.</i>",
             reply_markup=kb,
-            parse_mode=ParseMode.HTML
         )
         return
+
+    # 3. Any other DM message/reply from user -> respond and auto-delete bot's own previous DM message
+    if user_id:
+        await send_or_replace_dm_settings(
+            bot,
+            user_id,
+            "⚙️ Use /settings to configure your groups or /help to view all commands.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="⚙️ Manage Group Settings", callback_data="dm:manage_settings")],
+                [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")],
+            ]),
+        )
 
 
 # ==============================================================================
@@ -8543,11 +8634,12 @@ async def handle_broadcast_command(message: Message, command: CommandObject, bot
             )
         else:
             PENDING_CUSTOM_INPUT[user_id] = (0, "broadcast:all")
-            await message.answer(
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
                 f"📢 <b>Broadcast to All Accepted Members ({len(ACCEPTED_MEMBERS_CACHE)} members)</b>\n\n"
                 f"Please send the message you wish to broadcast now.\n"
                 f"<i>HTML formatting tags (<b>bold</b>, <i>italic</i>, <code>code</code>, <a href='...'>link</a>) are supported.\nSend /cancel to abort.</i>",
-                parse_mode=ParseMode.HTML
             )
         return
 
@@ -8559,7 +8651,10 @@ async def handle_broadcast_command(message: Message, command: CommandObject, bot
         scope_label = "All Global Managed Groups"
 
     if not target_ids:
-        await message.answer(f"⚠️ No accepted members found for {scope_label} to broadcast to.")
+        if is_group:
+            await message.answer(f"⚠️ No accepted members found for {scope_label} to broadcast to.")
+        else:
+            await send_or_replace_dm_settings(bot, user_id, f"⚠️ No accepted members found for {scope_label} to broadcast to.")
         return
 
     token = str(uuid.uuid4())[:8]
@@ -8578,7 +8673,7 @@ async def handle_broadcast_command(message: Message, command: CommandObject, bot
          InlineKeyboardButton(text="❌ Cancel", callback_data=f"bcast_cancel:{token}")]
     ])
 
-    await message.answer(
+    preview_txt = (
         f"📢 <b>Broadcast Confirmation Preview</b>\n\n"
         f"🎯 <b>Target Audience:</b> {scope_label}\n"
         f"👥 <b>Total Recipients:</b> <code>{len(target_ids)} members</code>\n\n"
@@ -8586,10 +8681,12 @@ async def handle_broadcast_command(message: Message, command: CommandObject, bot
         f"────────────────────────\n"
         f"{msg_body}\n"
         f"────────────────────────\n\n"
-        f"⚠️ <i>Please confirm to dispatch this broadcast. It will be throttled at 25 msgs/sec.</i>",
-        reply_markup=confirm_kb,
-        parse_mode=ParseMode.HTML
+        f"⚠️ <i>Please confirm to dispatch this broadcast. It will be throttled at 25 msgs/sec.</i>"
     )
+    if is_group:
+        await message.answer(preview_txt, reply_markup=confirm_kb, parse_mode=ParseMode.HTML)
+    else:
+        await send_or_replace_dm_settings(bot, user_id, preview_txt, reply_markup=confirm_kb)
 
 
 @router.message(Command("members", "acceptedmembers"))
@@ -8677,12 +8774,14 @@ async def handle_help(message: Message, bot: Bot) -> None:
     )
 
     try:
-        reply_markup = None
         if message.chat.type == ChatType.PRIVATE:
+            uid = message.from_user.id if message.from_user else 0
             reply_markup = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="⬅️ Back", callback_data="dm:main_menu")]
             ])
-        await message.answer(text, reply_markup=reply_markup, parse_mode=ParseMode.HTML)
+            await send_or_replace_dm_settings(bot, uid, text, reply_markup=reply_markup)
+        else:
+            await message.answer(text, parse_mode=ParseMode.HTML)
     except Exception:
         pass
 
@@ -9291,37 +9390,28 @@ async def _resolve_target_details_for_admin_ops(
     return target_id, (target_name or f"User {target_id}"), target_username
 
 
-_FREE_LINK_TOKENS = frozenset({"link", "links", "bio", "biolink", "biolinks"})
-_FREE_CHANNEL_TOKENS = frozenset({"channel", "channels", "chan"})
-_FREE_BOTH_TOKENS = frozenset({"both", "all"})
+_FREE_BIO_TOKENS = frozenset({"bio"})
 
 
-def _extract_free_scope_and_target_args(raw_args: Optional[str], has_reply: bool) -> Tuple[str, str]:
+def _extract_free_scope_and_target_args(raw_args: Optional[str]) -> Tuple[str, str]:
     """
-    Fast single-pass parser extracting optional scope ('link', 'channel', 'both')
+    Fast single-pass parser extracting optional single attribute 'bio'
     and remaining target arguments for /free and /unfree.
-    Supports both orders when not replying ('/free @user link' or '/free link @user').
+    - No attribute ('/free'): scope='media' (exempts stickers, images, and media).
+    - Attribute 'bio' ('/free bio'): scope='bio' (exempts bio links & connected channel).
     """
     if not raw_args:
-        return "both", ""
+        return "default", ""
     tokens = raw_args.strip().split()
     if not tokens:
-        return "both", ""
+        return "default", ""
 
-    scope = "both"
+    scope = "default"
     remaining: List[str] = []
     for tok in tokens:
-        low = tok.lower()
-        if scope == "both":
-            if low in _FREE_LINK_TOKENS:
-                scope = "link"
-                continue
-            if low in _FREE_CHANNEL_TOKENS:
-                scope = "channel"
-                continue
-            if low in _FREE_BOTH_TOKENS:
-                scope = "both"
-                continue
+        if scope == "default" and tok.lower() in _FREE_BIO_TOKENS:
+            scope = "bio"
+            continue
         remaining.append(tok)
 
     return scope, " ".join(remaining)
@@ -9331,7 +9421,7 @@ def _extract_free_scope_and_target_args(raw_args: Optional[str], has_reply: bool
 async def handle_profile_exemption_commands(message: Message, command: CommandObject, bot: Bot) -> None:
     await wipe_trigger(message)
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
-        await message.answer("❌ Profile exemption commands can only be used inside a group.")
+        await message.answer("❌ Exemption commands can only be used inside a group.")
         return
 
     chat_id = message.chat.id
@@ -9341,14 +9431,13 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
     if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
         await send_ephemeral(
             message,
-            "❌ Only the Group Owner, Verified Anonymous Admins, or Authorized Admins can manage profile exemptions.",
+            "❌ Only the Group Owner, Verified Anonymous Admins, or Authorized Admins can manage exemptions.",
         )
         return
 
     cmd_name = (command.command or "free").lower() if command else "free"
-    has_reply = bool(message.reply_to_message and (message.reply_to_message.from_user or message.reply_to_message.sender_chat))
     raw_args = command.args if command else None
-    scope_arg, target_args_str = _extract_free_scope_and_target_args(raw_args, has_reply=has_reply)
+    scope_arg, target_args_str = _extract_free_scope_and_target_args(raw_args)
 
     target_cmd = (
         CommandObject(prefix="/", command=cmd_name, args=target_args_str)
@@ -9360,34 +9449,32 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
         await send_ephemeral(
             message,
             f"⚠️ <b>Usage:</b> Reply to a member's message or specify <code>@username</code> / user ID:\n"
-            f"• <code>/{cmd_name}</code> (both Bio Links &amp; Channel)\n"
-            f"• <code>/{cmd_name} link</code> (Bio Links only)\n"
-            f"• <code>/{cmd_name} channel</code> (Connected Channel only)",
+            f"• <code>/{cmd_name}</code> (stickers, images &amp; media)\n"
+            f"• <code>/{cmd_name} bio</code> (bio links &amp; connected channel)",
         )
         return
 
     cur = await get_profile_exemption_cached(chat_id, target_id)
+    free_media = bool(cur.get("exempt_media", False))
     free_bio = bool(cur.get("exempt_bio_links", cur.get("free_bio", False)))
     free_channel = bool(cur.get("exempt_connected_channel", cur.get("free_channel", False)))
 
     if cmd_name == "free":
-        if scope_arg == "link":
+        if scope_arg == "bio":
             free_bio = True
-        elif scope_arg == "channel":
             free_channel = True
         else:
-            free_bio = True
-            free_channel = True
+            free_media = True
     elif cmd_name == "freebio":
         free_bio = True
     elif cmd_name == "freechannel":
         free_channel = True
     elif cmd_name == "unfree":
-        if scope_arg == "link":
+        if scope_arg == "bio":
             free_bio = False
-        elif scope_arg == "channel":
             free_channel = False
         else:
+            free_media = False
             free_bio = False
             free_channel = False
     elif cmd_name == "unfreebio":
@@ -9398,13 +9485,14 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
     now_iso = datetime.now(timezone.utc).isoformat()
     granted_by = user_id if (user_id and user_id != 1087968824) else None
 
-    if not free_bio and not free_channel:
+    if not free_media and not free_bio and not free_channel:
         PROFILE_EXEMPTIONS_CACHE[chat_id].pop(target_id, None)
         DatabaseService.delete_profile_exemption_background(chat_id, target_id)
     else:
         record = {
             "chat_id": chat_id,
             "user_id": target_id,
+            "exempt_media": free_media,
             "exempt_bio_links": free_bio,
             "exempt_connected_channel": free_channel,
             "granted_by": granted_by,
@@ -9421,29 +9509,31 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
         user_id,
         target_id,
         cmd_name,
-        reason=f"bio={free_bio}, channel={free_channel}",
+        reason=f"media={free_media}, bio={free_bio}, channel={free_channel}",
     )
 
     mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name)}</a>"
-    if not free_bio and not free_channel:
+    if not free_media and not free_bio and not free_channel:
         await send_ephemeral(
             message,
-            f"🔓 <b>Profile Exemption Removed</b>\n"
+            f"🔓 <b>Exemption Removed</b>\n"
             f"👤 <b>Member:</b> {mention} (<code>{target_id}</code>)\n"
-            f"ℹ️ Configured group profile checks now apply again.",
+            f"ℹ️ Configured group media and profile checks now apply again.",
             delay=6,
         )
     else:
         scopes = []
+        if free_media:
+            scopes.append("Stickers, Images & Media")
         if free_bio:
             scopes.append("Bio Links")
         if free_channel:
             scopes.append("Connected Channel")
         await send_ephemeral(
             message,
-            f"🛡️ <b>Profile Exemption Updated</b>\n"
+            f"🛡️ <b>Exemption Updated</b>\n"
             f"👤 <b>Member:</b> {mention} (<code>{target_id}</code>)\n"
-            f"✅ <b>Exempted From:</b> {', '.join(scopes)}\n"
+            f"✅ <b>Allowed:</b> {', '.join(scopes)}\n"
             f"<i>Unrelated moderation rules (spam, flood, words, chat links) remain active.</i>",
             delay=6,
         )
@@ -9474,13 +9564,13 @@ async def handle_freelist_command(message: Message, bot: Bot) -> None:
     exempted = {
         uid: rec
         for uid, rec in PROFILE_EXEMPTIONS_CACHE.get(chat_id, {}).items()
-        if rec.get("exempt_bio_links") or rec.get("exempt_connected_channel")
+        if rec.get("exempt_media") or rec.get("exempt_bio_links") or rec.get("exempt_connected_channel")
     }
     if not exempted:
         await send_ephemeral(
             message,
-            "👥 <b>Profile-Exempted Members:</b> <i>None in this group.</i>\n\n"
-            "👉 Use <code>/free</code>, <code>/freebio</code>, or <code>/freechannel</code>.",
+            "👥 <b>Exempted Members:</b> <i>None in this group.</i>\n\n"
+            "👉 Use <code>/free</code> (media) or <code>/free bio</code> (bio links &amp; channel).",
             delay=8,
         )
         return
@@ -9489,6 +9579,8 @@ async def handle_freelist_command(message: Message, bot: Bot) -> None:
     for uid, rec in list(exempted.items())[:25]:
         name = html.escape(str(rec.get("user_name") or rec.get("full_name") or f"User {uid}"))
         badges = []
+        if rec.get("exempt_media"):
+            badges.append("Media")
         if rec.get("exempt_bio_links"):
             badges.append("Bio")
         if rec.get("exempt_connected_channel"):
@@ -9724,11 +9816,11 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="addexcept", description="Designate admin to receive reports"),
         BotCommand(command="remexcept", description="Remove admin from report recipients"),
         BotCommand(command="excepted", description="List excepted report admins"),
-        BotCommand(command="free", description="Exempt member from profile checks"),
+        BotCommand(command="free", description="Exempt user media (/free bio for bio & channel)"),
         BotCommand(command="freebio", description="Exempt member from Bio Links check"),
         BotCommand(command="freechannel", description="Exempt member from Connected Channel check"),
-        BotCommand(command="unfree", description="Remove profile-check exemptions"),
-        BotCommand(command="freelist", description="List profile-exempted members"),
+        BotCommand(command="unfree", description="Remove media or bio/channel exemptions"),
+        BotCommand(command="freelist", description="List exempted members"),
         BotCommand(command="addadmin", description="Authorize a Telegram admin for MANAGER"),
         BotCommand(command="remadmin", description="Revoke MANAGER admin authorization"),
         BotCommand(command="adminlist", description="List authorized MANAGER admins"),

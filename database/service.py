@@ -653,7 +653,7 @@ class DatabaseService:
                 if cid and uid:
                     try:
                         model = ProfileExemptionModel.model_validate(doc)
-                        if model.exempt_bio_links or model.exempt_connected_channel:
+                        if model.exempt_media or model.exempt_bio_links or model.exempt_connected_channel:
                             cache_dict.setdefault(int(cid), {})[int(uid)] = model.model_dump()
                             count += 1
                     except Exception as parse_err:
@@ -694,7 +694,7 @@ class DatabaseService:
             return False
         try:
             model = ProfileExemptionModel.model_validate(record)
-            if not model.exempt_bio_links and not model.exempt_connected_channel:
+            if not model.exempt_media and not model.exempt_bio_links and not model.exempt_connected_channel:
                 await db.profile_exemptions.delete_one({"chat_id": model.chat_id, "user_id": model.user_id})
                 return True
             now = datetime.now(timezone.utc)
@@ -704,6 +704,7 @@ class DatabaseService:
                     "$set": {
                         "chat_id": model.chat_id,
                         "user_id": model.user_id,
+                        "exempt_media": model.exempt_media,
                         "exempt_bio_links": model.exempt_bio_links,
                         "exempt_connected_channel": model.exempt_connected_channel,
                         "user_name": model.user_name,

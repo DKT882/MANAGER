@@ -260,7 +260,8 @@ class TestMentionAllEngineAndScheduler(unittest.IsolatedAsyncioTestCase):
         self.aiogram_bot = MagicMock()
         self.aiogram_bot.id = 999000
         self.aiogram_bot.get_chat_member_count = AsyncMock(return_value=23)
-        self.aiogram_bot.send_message = AsyncMock()
+        self.aiogram_bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=901))
+        self.aiogram_bot.delete_message = AsyncMock()
 
     async def test_batches_of_10_filtering_duplicates_no_usernames_and_link_preview(self):
         # 23 eligible humans (mix with/without usernames), plus duplicate, bot, deleted, opt-out
@@ -697,17 +698,20 @@ class TestMentionAllEngineAndScheduler(unittest.IsolatedAsyncioTestCase):
             prompt_cbs = [b.callback_data for row in prompt_kb.inline_keyboard for b in row]
             self.assertIn(f"dm:ma_start_now:{chat_id}", prompt_cbs)
 
-            # 3. Sending text + link in DM produces confirmation card, and confirming sends text + random emoji mentions
+            # 3. Sending text + link in DM deletes bot's previous DM message and sends confirmation card
+            bot.LAST_DM_SETTINGS_MSG[admin_id] = 777
             dm_msg = MagicMock()
             dm_msg.chat = MagicMock(type=ChatType.PRIVATE, id=admin_id)
             dm_msg.from_user = MagicMock(id=admin_id, full_name="Admin")
             dm_msg.text = "Important update!\nhttps://t.me/examplegroup"
             dm_msg.caption = None
             dm_msg.entities = []
-            dm_msg.answer = AsyncMock()
+            dm_msg.delete = AsyncMock()
             await bot.handle_dm_custom_text(dm_msg, self.aiogram_bot)
 
-            confirm_kb = dm_msg.answer.await_args.kwargs["reply_markup"]
+            self.aiogram_bot.delete_message.assert_awaited_with(chat_id=admin_id, message_id=777)
+            dm_msg.delete.assert_not_awaited()
+            confirm_kb = self.aiogram_bot.send_message.await_args.kwargs["reply_markup"]
             confirm_cb = confirm_kb.inline_keyboard[0][0].callback_data
             self.assertTrue(confirm_cb.startswith("dm:ma_confirm:"))
 

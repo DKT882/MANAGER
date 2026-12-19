@@ -306,60 +306,136 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
             res_b = await bot.verify_member_profile_on_message(_make_group_message(self.chat_b, target, message_id=42), self.fake_bot)
             self.assertTrue(res_b)
 
-        # Unrelated moderation (e.g. banned word) is NOT bypassed even when fully /free
-        cmd_free = SimpleNamespace(command="free", args="")
+        # /free (reply) sets exempt_media=True so user can send stickers/images/media even when blocked
+        bot.CHAT_SETTINGS[self.chat_a]["block_sticker"] = True
+        bot.CHAT_SETTINGS[self.chat_a]["block_photo"] = True
+        msg_stk_blocked = _make_group_message(self.chat_a, target, text="", message_id=420)
+        msg_stk_blocked.sticker = SimpleNamespace(file_unique_id="stk1")
+        with patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=True, bio_text="Clean", channel_available=False))):
+            await bot.message_media_and_link_interceptor(msg_stk_blocked, self.fake_bot)
+        msg_stk_blocked.delete.assert_awaited_once()
+
         await bot.handle_profile_exemption_commands(
             _make_group_message(self.chat_a, owner, text="/free", message_id=43, reply_user=target),
-            cmd_free,
+            SimpleNamespace(command="free", args=""),
             self.fake_bot,
         )
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_media"])
+        msg_stk_free = _make_group_message(self.chat_a, target, text="", message_id=430)
+        msg_stk_free.sticker = SimpleNamespace(file_unique_id="stk2")
+        with patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=True, bio_text="Clean", channel_available=False))):
+            await bot.message_media_and_link_interceptor(msg_stk_free, self.fake_bot)
+        msg_stk_free.delete.assert_not_awaited()
+
+        # Unrelated moderation (e.g. banned word) is NOT bypassed even when freed
         bot.CHAT_SETTINGS[self.chat_a]["banned_words_enabled"] = True
         bot.CHAT_SETTINGS[self.chat_a]["banned_words"] = ["scamcoin"]
         msg_word = _make_group_message(self.chat_a, target, text="buy scamcoin now", message_id=44)
         await bot.message_media_and_link_interceptor(msg_word, self.fake_bot)
         msg_word.delete.assert_awaited_once()
 
-        # /unfree restores checks
-        cmd_unfree = SimpleNamespace(command="unfree", args="")
-        await bot.handle_profile_exemption_commands(
-            _make_group_message(self.chat_a, owner, text="/unfree", message_id=45, reply_user=target),
-            cmd_unfree,
-            self.fake_bot,
-        )
-        self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_a, {}))
-
-        # /free link and /free channel (via reply & via @username in either order), plus /unfree link & /unfree channel
+        # /free bio (reply and @username) exempts BOTH Bio Links and Connected Channel while preserving exempt_media
         bot.USERNAME_CACHE["targetuser"] = (3001, "Target")
         await bot.handle_profile_exemption_commands(
-            _make_group_message(self.chat_a, owner, text="/free link", message_id=46, reply_user=target),
-            SimpleNamespace(command="free", args="link"),
+            _make_group_message(self.chat_a, owner, text="/free bio", message_id=46, reply_user=target),
+            SimpleNamespace(command="free", args="bio"),
             self.fake_bot,
         )
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_media"])
         self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
+
+        bot.CHAT_SETTINGS[self.chat_a]["check_bio_links"] = True
+        bot.CHAT_SETTINGS[self.chat_a]["check_connected_channel"] = True
+        with patch.object(
+            bot.PROFILE_INSPECTOR,
+            "get_profile",
+            new=AsyncMock(return_value=ProfileSnapshot(
+                user_id=3001, bio_available=True, bio_text="t.me/spam", channel_available=True, personal_channel_id=1234
+            )),
+        ):
+            self.assertFalse(await bot.verify_member_profile_on_message(_make_group_message(self.chat_a, target, message_id=461), self.fake_bot))
+
+        # /unfree @targetuser bio removes bio & channel exemptions while keeping exempt_media
+        await bot.handle_profile_exemption_commands(
+            _make_group_message(self.chat_a, owner, text="/unfree @targetuser bio", message_id=48),
+            SimpleNamespace(command="unfree", args="@targetuser bio"),
+            self.fake_bot,
+        )
+        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_media"])
+        self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
         self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
 
+        # /unfree (reply) removes all exemptions cleanly
         await bot.handle_profile_exemption_commands(
-            _make_group_message(self.chat_a, owner, text="/free channel @targetuser", message_id=47),
-            SimpleNamespace(command="free", args="channel @targetuser"),
-            self.fake_bot,
-        )
-        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
-        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
-
-        await bot.handle_profile_exemption_commands(
-            _make_group_message(self.chat_a, owner, text="/unfree link", message_id=48, reply_user=target),
-            SimpleNamespace(command="unfree", args="link"),
-            self.fake_bot,
-        )
-        self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
-        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
-
-        await bot.handle_profile_exemption_commands(
-            _make_group_message(self.chat_a, owner, text="/unfree @targetuser channel", message_id=49),
-            SimpleNamespace(command="unfree", args="@targetuser channel"),
+            _make_group_message(self.chat_a, owner, text="/unfree", message_id=49, reply_user=target),
+            SimpleNamespace(command="unfree", args=""),
             self.fake_bot,
         )
         self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_a, {}))
+
+    async def test_links_forwarded_setting_and_restricted_senders(self):
+        owner = _make_user(10, "Owner")
+        ord_admin = _make_user(20, "OrdAdmin")
+        auth_admin = _make_user(30, "AuthAdmin")
+        anon_admin = _make_user(50, "AnonAdmin")
+        regular = _make_user(40, "Regular")
+        roles = {
+            10: ChatMemberOwner(user=owner, is_anonymous=False),
+            20: MagicMock(
+                spec=ChatMemberAdministrator,
+                user=ord_admin, is_anonymous=False, can_restrict_members=True,
+                can_delete_messages=True, can_promote_members=True, can_pin_messages=True,
+                can_invite_users=True, can_change_info=False,
+            ),
+            30: MagicMock(
+                spec=ChatMemberAdministrator,
+                user=auth_admin, is_anonymous=False, can_restrict_members=True,
+                can_delete_messages=True, can_promote_members=False, can_pin_messages=True,
+                can_invite_users=True, can_change_info=False,
+            ),
+            50: MagicMock(
+                spec=ChatMemberAdministrator,
+                user=anon_admin, is_anonymous=True, can_restrict_members=False,
+                can_delete_messages=False, can_promote_members=False, can_pin_messages=False,
+                can_invite_users=False, can_change_info=False,
+            ),
+            40: ChatMemberMember(user=regular),
+        }
+        self.fake_bot.get_chat_member = AsyncMock(side_effect=lambda chat_id, user_id: roles[user_id])
+        bot.AUTHORIZED_ADMINS_CACHE[self.chat_a][30] = {"chat_id": self.chat_a, "user_id": 30, "can_delegate": False}
+
+        # Links menu shows Forwarded button and DM callback toggles block_forwarding
+        links_kb = bot.generate_links_keyboard(self.chat_a, is_dm=True)
+        links_cbs = [b.callback_data for row in links_kb.inline_keyboard for b in row]
+        self.assertIn(f"dm:links_forwarded:{self.chat_a}", links_cbs)
+
+        q_fwd = _make_callback(self.chat_a, 10, f"dm:links_forwarded:{self.chat_a}")
+        await bot.handle_settings_callback(q_fwd, self.fake_bot)
+        self.assertTrue(bot.CHAT_SETTINGS[self.chat_a]["block_forwarding"])
+
+        bot.CHAT_SETTINGS[self.chat_a]["check_bio_links"] = False
+        bot.CHAT_SETTINGS[self.chat_a]["check_connected_channel"] = False
+
+        def _fwd_msg(sender: User, mid: int):
+            m = _make_group_message(self.chat_a, sender, text="Forwarded post", message_id=mid)
+            m.forward_origin = SimpleNamespace(date=123456)
+            return m
+
+        # Regular member & ordinary Telegram admin -> auto-deleted
+        m_reg = _fwd_msg(regular, 801)
+        await bot.message_media_and_link_interceptor(m_reg, self.fake_bot)
+        m_reg.delete.assert_awaited_once()
+
+        m_ord = _fwd_msg(ord_admin, 802)
+        await bot.message_media_and_link_interceptor(m_ord, self.fake_bot)
+        m_ord.delete.assert_awaited_once()
+
+        # Owner, Added Admin (/addadmin), and Anonymous Admin -> allowed to forward
+        for idx, allowed_u in enumerate((owner, auth_admin, anon_admin), start=803):
+            m_ok = _fwd_msg(allowed_u, idx)
+            await bot.message_media_and_link_interceptor(m_ok, self.fake_bot)
+            m_ok.delete.assert_not_awaited()
 
     async def test_admin_exemptions_and_telegram_restriction_handling(self):
         admin_user = _make_user(4001, "RegularAdmin")
@@ -599,6 +675,33 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][700]["exempt_connected_channel"])
         await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:exrem:{self.chat_a}:700:0"), self.fake_bot)
         self.assertNotIn(700, bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a])
+
+        # Every DM bot response (/help, /cancel, arbitrary admin msg) auto-deletes only the bot's own above message
+        msg_counter = [100]
+        def _next_msg(*args, **kwargs):
+            msg_counter[0] += 1
+            return SimpleNamespace(message_id=msg_counter[0])
+        self.fake_bot.send_message = AsyncMock(side_effect=_next_msg)
+        self.fake_bot.delete_message.reset_mock()
+
+        bot.LAST_DM_SETTINGS_MSG[10] = 555
+        help_msg = MagicMock(chat=SimpleNamespace(id=10, type=ChatType.PRIVATE), from_user=owner, delete=AsyncMock())
+        await bot.handle_help(help_msg, self.fake_bot)
+        self.fake_bot.delete_message.assert_awaited_with(chat_id=10, message_id=555)
+        help_msg.delete.assert_not_awaited()
+        self.assertEqual(bot.LAST_DM_SETTINGS_MSG[10], 101)
+
+        cancel_msg = MagicMock(chat=SimpleNamespace(id=10, type=ChatType.PRIVATE), from_user=owner, delete=AsyncMock())
+        await bot.handle_dm_cancel_input(cancel_msg, self.fake_bot)
+        self.fake_bot.delete_message.assert_awaited_with(chat_id=10, message_id=101)
+        cancel_msg.delete.assert_not_awaited()
+        self.assertEqual(bot.LAST_DM_SETTINGS_MSG[10], 102)
+
+        any_dm_msg = MagicMock(chat=SimpleNamespace(id=10, type=ChatType.PRIVATE), from_user=owner, text="hi", delete=AsyncMock())
+        await bot.handle_dm_custom_text(any_dm_msg, self.fake_bot)
+        self.fake_bot.delete_message.assert_awaited_with(chat_id=10, message_id=102)
+        any_dm_msg.delete.assert_not_awaited()
+        self.assertEqual(bot.LAST_DM_SETTINGS_MSG[10], 103)
 
 
 class TestProfileInspectorCachingAndResilience(unittest.IsolatedAsyncioTestCase):
