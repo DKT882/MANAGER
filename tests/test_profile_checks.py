@@ -625,8 +625,8 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         owner = _make_user(10, "Owner")
         self.fake_bot.get_chat_member = AsyncMock(return_value=ChatMemberOwner(user=owner, is_anonymous=False))
 
-        # Render all 6 profile check menus and verify EVERY callback_data stays within Telegram's 64-byte limit
-        for sub in ("checks", "biopunish", "chanpunish", "adminexempt", "exemptmembers", "authadmins"):
+        # Render all 7 profile check menus and verify EVERY callback_data stays within Telegram's 64-byte limit
+        for sub in ("checks", "biopunish", "chanpunish", "adminexempt", "exemptmembers", "authadmins", "profmsgs"):
             txt, kb = bot.render_submenu(sub, "Group A", bot.CHAT_SETTINGS[self.chat_a], self.chat_a, is_dm=True)
             self.assertTrue(len(txt) > 10)
             self.assertTrue(len(kb.inline_keyboard) >= 2)
@@ -702,6 +702,77 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         self.fake_bot.delete_message.assert_awaited_with(chat_id=10, message_id=102)
         any_dm_msg.delete.assert_not_awaited()
         self.assertEqual(bot.LAST_DM_SETTINGS_MSG[10], 103)
+
+    async def test_custom_bio_and_channel_reply_messages_and_autodelete(self):
+        owner = _make_user(10, "Owner")
+        violator = _make_user(6100, "PromoUser", username="promouser")
+        self.fake_bot.get_chat_member = AsyncMock(
+            side_effect=lambda chat_id, user_id: (
+                ChatMemberOwner(user=owner, is_anonymous=False) if user_id == 10 else ChatMemberMember(user=violator)
+            )
+        )
+        s = bot.CHAT_SETTINGS[self.chat_a]
+        s["check_bio_links"] = True
+        s["check_connected_channel"] = True
+        s["bio_links_punishment"] = "delete"
+        s["connected_channel_punishment"] = "delete"
+
+        # 1. Configure custom Bio Link Msg & toggle Auto Delete OFF via DM callbacks + custom text
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:cust:profmsg_bio:{self.chat_a}"), self.fake_bot)
+        pm_bio = MagicMock(chat=SimpleNamespace(id=10, type=ChatType.PRIVATE), from_user=owner, text="Hi {mention} ({username})! Remove bio link in {chat_title}.")
+        await bot.handle_dm_custom_text(pm_bio, self.fake_bot)
+        self.assertEqual(s["bio_links_msg"], "Hi {mention} ({username})! Remove bio link in {chat_title}.")
+
+        # Toggle Auto-Delete Bot Msg -> OFF (Keep)
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:pmtog:autodel:{self.chat_a}"), self.fake_bot)
+        self.assertFalse(s["profile_msg_autodel"])
+
+        # Violating Bio Links sends formatted group message and does NOT auto-delete it
+        self.fake_bot.send_message = AsyncMock(return_value=SimpleNamespace(delete=AsyncMock()))
+        self.fake_bot.delete_message.reset_mock()
+        with patch.object(
+            bot.PROFILE_INSPECTOR,
+            "get_profile",
+            new=AsyncMock(return_value=ProfileSnapshot(user_id=6100, bio_available=True, bio_text="https://promo.io", channel_available=False)),
+        ), patch.object(bot, "_delayed_delete", new=AsyncMock()) as spy_del:
+            await bot.verify_member_profile_on_message(_make_group_message(self.chat_a, violator, message_id=901), self.fake_bot)
+            self.fake_bot.delete_message.assert_awaited_once()
+            sent_text = self.fake_bot.send_message.await_args.kwargs["text"]
+            self.assertIn("@promouser", sent_text)
+            self.assertIn("Test Group", sent_text)
+            self.assertIn("tg://user?id=6100", sent_text)
+            spy_del.assert_not_called()
+
+        # Toggle Auto-Delete Bot Msg -> ON & disable Bio Link Msg -> sends nothing when Bio Link violates
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:pmtog:autodel:{self.chat_a}"), self.fake_bot)
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:pmtog:bio:{self.chat_a}"), self.fake_bot)
+        self.assertTrue(s["profile_msg_autodel"])
+        self.assertFalse(s["bio_links_msg_enabled"])
+
+        self.fake_bot.send_message.reset_mock()
+        with patch.object(
+            bot.PROFILE_INSPECTOR,
+            "get_profile",
+            new=AsyncMock(return_value=ProfileSnapshot(user_id=6100, bio_available=True, bio_text="https://promo.io", channel_available=False)),
+        ):
+            await bot.verify_member_profile_on_message(_make_group_message(self.chat_a, violator, message_id=902), self.fake_bot)
+            self.fake_bot.send_message.assert_not_awaited()
+
+        # Connected Channel Msg ON + Auto-Delete ON -> sends Channel Msg and schedules _delayed_delete
+        await bot.handle_settings_callback(_make_callback(self.chat_a, 10, f"dm:cust:profmsg_chan:{self.chat_a}"), self.fake_bot)
+        pm_ch = MagicMock(chat=SimpleNamespace(id=10, type=ChatType.PRIVATE), from_user=owner, text="Channel link removed for {username} [{id}]")
+        await bot.handle_dm_custom_text(pm_ch, self.fake_bot)
+        self.fake_bot.send_message.reset_mock()
+        with patch.object(
+            bot.PROFILE_INSPECTOR,
+            "get_profile",
+            new=AsyncMock(return_value=ProfileSnapshot(user_id=6100, bio_available=True, bio_text="Clean", channel_available=True, personal_channel_id=777999)),
+        ), patch.object(bot, "_delayed_delete", new=AsyncMock()) as spy_del2:
+            await bot.verify_member_profile_on_message(_make_group_message(self.chat_a, violator, message_id=903), self.fake_bot)
+            await asyncio.sleep(0)
+            sent_ch_text = self.fake_bot.send_message.await_args.kwargs["text"]
+            self.assertIn("Channel link removed for @promouser [6100]", sent_ch_text)
+            spy_del2.assert_awaited_once()
 
 
 class TestProfileInspectorCachingAndResilience(unittest.IsolatedAsyncioTestCase):
@@ -812,11 +883,21 @@ class TestDatabasePersistenceModels(unittest.IsolatedAsyncioTestCase):
         mem["check_connected_channel"] = True
         mem["bio_links_punishment"] = "delete_ban"
         mem["bio_links_punishment_duration"] = 7200
+        mem["bio_links_msg_enabled"] = False
+        mem["bio_links_msg"] = "Custom {mention}"
+        mem["connected_channel_msg_enabled"] = False
+        mem["connected_channel_msg"] = "Chan {username}"
+        mem["profile_msg_autodel"] = False
         model2 = ChatSettingsModel.from_in_memory_dict(-100123456, "Legacy Chat", mem)
         self.assertFalse(model2.check_bio_links)
         self.assertTrue(model2.check_connected_channel)
         self.assertEqual(model2.bio_links_punishment, "delete_ban")
         self.assertEqual(model2.bio_links_punishment_duration, 7200)
+        self.assertFalse(model2.bio_links_msg_enabled)
+        self.assertEqual(model2.bio_links_msg, "Custom {mention}")
+        self.assertFalse(model2.connected_channel_msg_enabled)
+        self.assertEqual(model2.connected_channel_msg, "Chan {username}")
+        self.assertFalse(model2.profile_msg_autodel)
 
         ex_model = ProfileExemptionModel(chat_id=-1001, user_id=22, exempt_bio_links=True, exempt_connected_channel=False, granted_by=10)
         self.assertTrue(ex_model.exempt_bio_links)

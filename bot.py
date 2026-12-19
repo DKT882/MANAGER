@@ -193,6 +193,11 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "allow_admin_bio_links": True,
     "allow_admin_connected_channels": True,
     "admin_delegation_enabled": False,
+    "bio_links_msg_enabled": True,
+    "bio_links_msg": "",
+    "connected_channel_msg_enabled": True,
+    "connected_channel_msg": "",
+    "profile_msg_autodel": True,
     # Admin reporting (@Admin)
     "admin_alert_enabled": True,
     "admin_alert_pm": True,
@@ -1966,6 +1971,34 @@ async def handle_mention_optin(message: Message, bot: Bot) -> None:
 _HYDRATED_EXEMPTION_CHATS: set = set()
 
 
+DEFAULT_BIO_LINK_DELETE_MSG = (
+    "⚠️ {mention}, your message was deleted because bio links are not allowed in <b>{chat_title}</b>."
+)
+DEFAULT_CONN_CHANNEL_DELETE_MSG = (
+    "⚠️ {mention}, your message was deleted because a connected channel is not allowed in <b>{chat_title}</b>."
+)
+
+
+def _render_profile_reply_template(template: str, user: types.User, chat_title: str, reason: str) -> str:
+    """Fast placeholder substitution for profile-violation group notices."""
+    safe_name = html.escape(user.full_name or user.first_name or f"User {user.id}")
+    mention = f"<a href='tg://user?id={user.id}'>{safe_name}</a>"
+    username_val = f"@{html.escape(user.username)}" if user.username else safe_name
+    safe_title = html.escape(chat_title or "Group")
+    safe_reason = html.escape(reason or "Profile Policy Violation")
+    return (
+        template
+        .replace("{mention}", mention)
+        .replace("{name}", safe_name)
+        .replace("{first_name}", html.escape(user.first_name or safe_name))
+        .replace("{username}", username_val)
+        .replace("{id}", str(user.id))
+        .replace("{chat_title}", safe_title)
+        .replace("{group}", safe_title)
+        .replace("{reason}", safe_reason)
+    )
+
+
 async def get_profile_exemption_cached(chat_id: int, user_id: int) -> Dict[str, Any]:
     """Returns group-specific profile exemption record from RAM cache with lazy MongoDB fallback."""
     chat_map = PROFILE_EXEMPTIONS_CACHE.get(chat_id)
@@ -2135,7 +2168,34 @@ async def verify_member_profile_on_message(message: Message, bot: Bot) -> bool:
     user_mention = f"<a href='tg://user?id={user.id}'>{html.escape(user.full_name or user.first_name or str(user.id))}</a>"
     log_chan = settings.get("log_channel") or settings.get("log_channel_id")
 
-    if action in ("mute", "kick", "ban") or (do_delete and action == "none"):
+    sent_custom_notice = False
+    if delete_ok:
+        reply_parts: List[str] = []
+        if bio_violated and settings.get("bio_links_msg_enabled", True):
+            tpl_bio = (settings.get("bio_links_msg") or "").strip() or DEFAULT_BIO_LINK_DELETE_MSG
+            reply_parts.append(tpl_bio)
+        if chan_violated and settings.get("connected_channel_msg_enabled", True):
+            tpl_chan = (settings.get("connected_channel_msg") or "").strip() or DEFAULT_CONN_CHANNEL_DELETE_MSG
+            if tpl_chan not in reply_parts:
+                reply_parts.append(tpl_chan)
+        if reply_parts:
+            c_title = getattr(message.chat, "title", None) or CHAT_TITLES.get(chat_id) or "Group"
+            rendered_notice = _render_profile_reply_template("\n\n".join(reply_parts), user, c_title, reason)
+            sent_msg = None
+            try:
+                sent_msg = await bot.send_message(chat_id=chat_id, text=rendered_notice, parse_mode=ParseMode.HTML)
+            except Exception:
+                try:
+                    plain_notice = re.sub(r"<[^>]+>", "", rendered_notice)
+                    sent_msg = await bot.send_message(chat_id=chat_id, text=plain_notice)
+                except Exception:
+                    pass
+            if sent_msg is not None:
+                sent_custom_notice = True
+                if settings.get("profile_msg_autodel", True):
+                    asyncio.create_task(_delayed_delete(sent_msg, 5))
+
+    if not sent_custom_notice and action in ("mute", "kick", "ban"):
         summary_parts = []
         if delete_ok:
             summary_parts.append("Message deleted")
@@ -3527,7 +3587,54 @@ def generate_checks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
         [InlineKeyboardButton(text="🛡️ Administrator Exemptions", callback_data=f"{prefix}menu:adminexempt:{chat_id}")],
         [InlineKeyboardButton(text="👥 Exempted Members", callback_data=f"{prefix}menu:exemptmembers:{chat_id}")],
         [InlineKeyboardButton(text="🔐 Authorized Administrators", callback_data=f"{prefix}menu:authadmins:{chat_id}")],
+        [InlineKeyboardButton(text="💬 Auto Reply Messages", callback_data=f"{prefix}menu:profmsgs:{chat_id}")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")],
+    ])
+
+
+def format_profmsgs_text(chat_title: str, s: Dict[str, Any]) -> str:
+    bio_on = "🟢 ON" if s.get("bio_links_msg_enabled", True) else "⚪ OFF"
+    chan_on = "🟢 ON" if s.get("connected_channel_msg_enabled", True) else "⚪ OFF"
+    autodel_on = "🟢 ON (5s)" if s.get("profile_msg_autodel", True) else "⚪ OFF (Keep)"
+    bio_tpl = (s.get("bio_links_msg") or "").strip() or DEFAULT_BIO_LINK_DELETE_MSG
+    chan_tpl = (s.get("connected_channel_msg") or "").strip() or DEFAULT_CONN_CHANNEL_DELETE_MSG
+    bio_prev = html.escape(bio_tpl[:120] + ("..." if len(bio_tpl) > 120 else ""))
+    chan_prev = html.escape(chan_tpl[:120] + ("..." if len(chan_tpl) > 120 else ""))
+    return (
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
+        "💬 <b>Violation Reply Messages</b>\n"
+        "Auto-send a message in the group after deleting a user's message due to Bio Links or Connected Channel.\n\n"
+        f"• <b>Bio Link Msg:</b> {bio_on}\n"
+        f"  <i>{bio_prev}</i>\n\n"
+        f"• <b>Bio Channel Msg:</b> {chan_on}\n"
+        f"  <i>{chan_prev}</i>\n\n"
+        f"• <b>Auto Delete Bot Msg:</b> {autodel_on}\n\n"
+        "<b>Available Attributes:</b>\n"
+        "<code>{mention}</code> • <code>{username}</code> • <code>{name}</code> • <code>{first_name}</code> • <code>{id}</code> • <code>{chat_title}</code> • <code>{reason}</code>"
+    )
+
+
+def generate_profmsgs_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    bio_lbl = "🟢 ON" if s.get("bio_links_msg_enabled", True) else "⚪ OFF"
+    chan_lbl = "🟢 ON" if s.get("connected_channel_msg_enabled", True) else "⚪ OFF"
+    autodel_lbl = "🟢 ON" if s.get("profile_msg_autodel", True) else "⚪ OFF"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=f"🔗 Bio Link Msg: {bio_lbl}", callback_data=f"{prefix}pmtog:bio:{chat_id}"),
+            InlineKeyboardButton(text="✍️ Set Bio Msg", callback_data=f"{prefix}cust:profmsg_bio:{chat_id}"),
+        ],
+        [
+            InlineKeyboardButton(text=f"📢 Bio Channel Msg: {chan_lbl}", callback_data=f"{prefix}pmtog:chan:{chat_id}"),
+            InlineKeyboardButton(text="✍️ Set Channel Msg", callback_data=f"{prefix}cust:profmsg_chan:{chat_id}"),
+        ],
+        [InlineKeyboardButton(text=f"🗑️ Auto Delete Bot Msg: {autodel_lbl}", callback_data=f"{prefix}pmtog:autodel:{chat_id}")],
+        [
+            InlineKeyboardButton(text="🔄 Reset Bio Msg", callback_data=f"{prefix}pmrst:bio:{chat_id}"),
+            InlineKeyboardButton(text="🔄 Reset Channel Msg", callback_data=f"{prefix}pmrst:chan:{chat_id}"),
+        ],
+        [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}menu:checks:{chat_id}")],
     ])
 
 
@@ -5911,6 +6018,8 @@ def render_submenu(subname: str, chat_title: str, s: Dict[str, Any], chat_id: in
         return format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=0), generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=0, viewer_id=0)
     elif subname == "authadmins":
         return format_authadmins_text(chat_title, s, chat_id=chat_id, page=0), generate_authadmins_keyboard(chat_id, is_dm=is_dm, page=0)
+    elif subname == "profmsgs":
+        return format_profmsgs_text(chat_title, s), generate_profmsgs_keyboard(chat_id, is_dm=is_dm)
     elif subname == "admincall":
         return format_admincall_text(chat_title, s), generate_admincall_keyboard(chat_id, is_dm=is_dm)
     elif subname == "blocks":
@@ -6071,7 +6180,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         except ValueError:
             await query.answer()
             return
-    elif action in ("ma_emoji", "ms_dur", "setbp", "setcp", "extype", "admex"):
+    elif action in ("ma_emoji", "ms_dur", "setbp", "setcp", "extype", "admex", "pmtog", "pmrst"):
         key = parts[2]
         try:
             chat_id = int(parts[3])
@@ -6838,6 +6947,35 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         await query.answer(f"{lbl}: {'Allowed (ON)' if s[field_key] else 'Checked (OFF)'}")
         return
 
+    if action == "pmtog":
+        key_map = {
+            "bio": ("bio_links_msg_enabled", True, "Bio Link Msg"),
+            "chan": ("connected_channel_msg_enabled", True, "Bio Channel Msg"),
+            "autodel": ("profile_msg_autodel", True, "Auto Delete Bot Msg"),
+        }
+        field_key, default_val, lbl = key_map.get(key, ("profile_msg_autodel", True, "Auto Delete Bot Msg"))
+        s[field_key] = not bool(s.get(field_key, default_val))
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = render_submenu("profmsgs", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(f"{lbl}: {'ON' if s[field_key] else 'OFF'}")
+        return
+
+    if action == "pmrst":
+        field_key = "bio_links_msg" if key == "bio" else "connected_channel_msg"
+        s[field_key] = ""
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text, kb = render_submenu("profmsgs", chat_title, s, chat_id, is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Reset to default message.")
+        return
+
     if action == "authdeleg_policy":
         if not await AUTH_SERVICE.can_manage_delegation_policy(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
             await query.answer("🔒 Only the Group Owner or Anonymous Admins can change who may add other admins.", show_alert=True)
@@ -6933,6 +7071,20 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
                 return
         if is_dm:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+            if subname in ("profmsg_bio", "profmsg_chan"):
+                lbl = "Bio Link Msg" if subname == "profmsg_bio" else "Bio Channel Msg"
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
+                    f"💬 <b>Set Custom {lbl}</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    f"Send the custom text to auto-send in the group after deleting the user's message.\n\n"
+                    f"<b>Available Attributes:</b>\n"
+                    f"<code>{{mention}}</code> • <code>{{username}}</code> • <code>{{name}}</code> • <code>{{first_name}}</code> • <code>{{id}}</code> • <code>{{chat_title}}</code> • <code>{{reason}}</code>\n\n"
+                    f"<i>Send <code>reset</code> to restore default, or /cancel to abort.</i>",
+                )
+                await query.answer("Send custom message in PM...")
+                return
             if subname in ("biopunish_dur", "chanpunish_dur"):
                 lbl = "Bio Links Punishment" if subname == "biopunish_dur" else "Connected Channel Punishment"
                 await send_or_replace_dm_settings(
@@ -7883,6 +8035,9 @@ async def handle_dm_cancel_input(message: Message, bot: Bot) -> None:
         elif subname in ("ms_dur", "ms_msg"):
             back_data = f"dm:menu:mentionsched:{chat_id}"
             back_label = "⏰ Return to Auto Mention Schedule"
+        elif subname in ("profmsg_bio", "profmsg_chan"):
+            back_data = f"dm:menu:profmsgs:{chat_id}"
+            back_label = "💬 Return to Violation Reply Messages"
         else:
             back_data = f"set:menu:{subname}:{chat_id}" if subname != "main" else f"set:page:1:{chat_id}"
             back_label = f"⚙️ Return to {subname.capitalize()} Settings"
@@ -8030,6 +8185,21 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             DatabaseService.save_settings_background(chat_id, chat_title, s)
             text = format_admsel_text(chat_title, s, target_id, target_name=target_name, target_username=target_username)
             kb = generate_admsel_keyboard(chat_id, target_id, s, is_dm=True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        # Profile Violation Reply Messages (Bio Link Msg / Bio Channel Msg)
+        if subname in ("profmsg_bio", "profmsg_chan"):
+            is_bio_msg = subname == "profmsg_bio"
+            msg_key = "bio_links_msg" if is_bio_msg else "connected_channel_msg"
+            en_key = "bio_links_msg_enabled" if is_bio_msg else "connected_channel_msg_enabled"
+            if custom_text.lower() in ("reset", "default", "clear"):
+                s[msg_key] = ""
+            else:
+                s[msg_key] = custom_text
+                s[en_key] = True
+            DatabaseService.save_settings_background(chat_id, chat_title, s)
+            text, kb = render_submenu("profmsgs", chat_title, s, chat_id, True)
             await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
             return
 

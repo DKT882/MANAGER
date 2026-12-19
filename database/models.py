@@ -196,6 +196,11 @@ class ChatSettingsModel(BaseModel):
     allow_admin_bio_links: bool = Field(default=True, description="Allow Telegram admins to have Bio Links")
     allow_admin_connected_channels: bool = Field(default=True, description="Allow Telegram admins to have Connected Channels")
     admin_delegation_enabled: bool = Field(default=False, description="Owner-controlled policy: allow delegated authorized admins to manage authorized admins")
+    bio_links_msg_enabled: bool = Field(default=True, description="Send customizable group message after deleting Bio Links violation")
+    bio_links_msg: str = Field(default="", description="Custom group message sent after Bio Links violation delete")
+    connected_channel_msg_enabled: bool = Field(default=True, description="Send customizable group message after deleting Connected Channel violation")
+    connected_channel_msg: str = Field(default="", description="Custom group message sent after Connected Channel violation delete")
+    profile_msg_autodel: bool = Field(default=True, description="Auto-delete bot group message sent after profile violation deletion")
 
     # Future-Proofing Extensibility Bags
     feature_flags: Dict[str, bool] = Field(
@@ -284,6 +289,11 @@ class ChatSettingsModel(BaseModel):
             "allow_admin_bio_links": getattr(self, "allow_admin_bio_links", True),
             "allow_admin_connected_channels": getattr(self, "allow_admin_connected_channels", True),
             "admin_delegation_enabled": getattr(self, "admin_delegation_enabled", False),
+            "bio_links_msg_enabled": getattr(self, "bio_links_msg_enabled", True),
+            "bio_links_msg": str(getattr(self, "bio_links_msg", "") or ""),
+            "connected_channel_msg_enabled": getattr(self, "connected_channel_msg_enabled", True),
+            "connected_channel_msg": str(getattr(self, "connected_channel_msg", "") or ""),
+            "profile_msg_autodel": getattr(self, "profile_msg_autodel", True),
         })
         return data
 
@@ -397,6 +407,11 @@ class ChatSettingsModel(BaseModel):
             allow_admin_bio_links=bool(mem_dict.get("allow_admin_bio_links", True)),
             allow_admin_connected_channels=bool(mem_dict.get("allow_admin_connected_channels", True)),
             admin_delegation_enabled=bool(mem_dict.get("admin_delegation_enabled", False)),
+            bio_links_msg_enabled=bool(mem_dict.get("bio_links_msg_enabled", True)),
+            bio_links_msg=str(mem_dict.get("bio_links_msg", "") or ""),
+            connected_channel_msg_enabled=bool(mem_dict.get("connected_channel_msg_enabled", True)),
+            connected_channel_msg=str(mem_dict.get("connected_channel_msg", "") or ""),
+            profile_msg_autodel=bool(mem_dict.get("profile_msg_autodel", True)),
             custom_attributes=custom_attrs,
         )
 
