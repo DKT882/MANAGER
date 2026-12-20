@@ -70,6 +70,30 @@ class DatabaseService:
         return count
 
     @staticmethod
+    async def hydrate_chat_settings(
+        chat_id: int,
+        cache_dict: Dict[int, Dict[str, Any]],
+        chat_titles_dict: Optional[Dict[int, str]] = None,
+    ) -> bool:
+        """Lazily loads a single group's configuration from MongoDB on cache miss."""
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            doc = await db.chat_settings.find_one({"chat_id": int(chat_id)}, {"_id": 0})
+            if not doc:
+                return False
+            migrated_doc = migrate_chat_settings_document(doc)
+            model = ChatSettingsModel.model_validate(migrated_doc)
+            cache_dict[int(chat_id)] = model.to_in_memory_dict()
+            if chat_titles_dict is not None and doc.get("chat_title"):
+                chat_titles_dict[int(chat_id)] = str(doc["chat_title"])
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to hydrate settings for chat {chat_id}: {e}")
+            return False
+
+    @staticmethod
     def _to_epoch(val: Any) -> Optional[float]:
         """Converts datetime or ISO timestamp string safely to UTC epoch float."""
         if isinstance(val, datetime):
@@ -636,8 +660,35 @@ class DatabaseService:
             return False
 
     # --------------------------------------------------------------------------
-    # 8. Group-Specific Profile Exemptions (/free, /freebio, /freechannel)
+    # 8. Group-Specific Profile Exemptions (/free, /free bio)
     # --------------------------------------------------------------------------
+    @staticmethod
+    async def hydrate_chat_profile_exemptions(
+        chat_id: int,
+        cache_dict: Dict[int, Dict[int, Dict[str, Any]]],
+    ) -> int:
+        """Loads all profile exemptions for a specific chat_id from MongoDB."""
+        db = get_db()
+        if db is None:
+            return 0
+        count = 0
+        try:
+            cid = int(chat_id)
+            cursor = db.profile_exemptions.find({"chat_id": cid}, {"_id": 0})
+            async for doc in cursor:
+                uid = doc.get("user_id")
+                if uid:
+                    try:
+                        model = ProfileExemptionModel.model_validate(doc)
+                        if model.exempt_media or model.exempt_bio_links or model.exempt_connected_channel:
+                            cache_dict.setdefault(cid, {})[int(uid)] = model.model_dump()
+                            count += 1
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to hydrate profile exemptions for chat {chat_id}: {e}")
+        return count
+
     @staticmethod
     async def hydrate_profile_exemptions(cache_dict: Dict[int, Dict[int, Dict[str, Any]]]) -> int:
         """Loads all per-group profile exemptions from MongoDB into memory cache on startup."""

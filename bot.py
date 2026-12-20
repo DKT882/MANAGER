@@ -480,19 +480,22 @@ async def get_cached_chat_title(bot: Bot, chat_id: int, fallback: Optional[str] 
     Returns group title from zero-latency memory cache.
     Eliminates redundant Telegram API roundtrips (100-300ms network latency per call)
     and slashes outbound bandwidth on Render.
+    Never pollutes CHAT_TITLES with generic fallback labels like 'Group'.
     """
-    if chat_id in CHAT_TITLES:
-        return CHAT_TITLES[chat_id]
-    if fallback and fallback != f"Group {chat_id}":
+    cached = CHAT_TITLES.get(chat_id)
+    if cached and cached not in ("Group", f"Group {chat_id}"):
+        return cached
+    if fallback and fallback not in ("Group", f"Group {chat_id}"):
         CHAT_TITLES[chat_id] = fallback
         return fallback
     try:
         c_info = await bot.get_chat(chat_id)
         title = c_info.title or f"Group {chat_id}"
-        CHAT_TITLES[chat_id] = title
+        if c_info.title:
+            CHAT_TITLES[chat_id] = title
         return title
     except Exception:
-        return fallback or f"Group {chat_id}"
+        return cached or fallback or f"Group {chat_id}"
 
 
 async def wipe_trigger(message: Message) -> None:
@@ -528,6 +531,17 @@ async def send_ephemeral(message: Message, text: str, delay: int = 5) -> None:
         pass
 
 
+_HYDRATED_SETTINGS_CHATS: set = set()
+
+
+async def ensure_chat_settings_loaded(chat_id: int) -> Dict[str, Any]:
+    """Ensures a group's MongoDB settings are hydrated into RAM once without per-message DB overhead."""
+    if chat_id and chat_id < 0 and chat_id not in _HYDRATED_SETTINGS_CHATS and MongoDBManager.is_connected():
+        _HYDRATED_SETTINGS_CHATS.add(chat_id)
+        await DatabaseService.hydrate_chat_settings(chat_id, CHAT_SETTINGS, CHAT_TITLES)
+    return CHAT_SETTINGS[chat_id]
+
+
 async def check_admin_rights(
     bot: Bot,
     chat_id: int,
@@ -554,32 +568,16 @@ async def check_admin_rights(
     if user_id == 777000:
         return False
 
-    # 1B. Check if user is an Exempted Admin for this chat (0ms RAM check + DB fallback)
+    # 1B. Check if user is an Exempted Admin for this chat (0ms RAM check + one-time lazy DB hydration)
     try:
         user_id_int = int(user_id)
+        if chat_id < 0 and chat_id not in _HYDRATED_SETTINGS_CHATS and MongoDBManager.is_connected():
+            await ensure_chat_settings_loaded(chat_id)
         if chat_id in CHAT_SETTINGS:
             raw_excepted = CHAT_SETTINGS[chat_id].get("excepted_admins", [])
             excepted_ids_int = {int(x) for x in raw_excepted if str(x).lstrip('-').isdigit()}
             if user_id_int in excepted_ids_int:
                 return True
-        # Fallback to MongoDB if not yet hydrated in memory
-        if MongoDBManager.is_connected():
-            db = MongoDBManager.get_database()
-            if db is not None:
-                doc = await db.chat_settings.find_one(
-                    {"chat_id": chat_id},
-                    {"reporting.excepted_admin_ids": 1, "custom_attributes.excepted_admins": 1, "_id": 0}
-                )
-                if doc:
-                    db_excepted = doc.get("reporting", {}).get("excepted_admin_ids", [])
-                    if not db_excepted:
-                        db_excepted = doc.get("custom_attributes", {}).get("excepted_admins", [])
-                    db_excepted_ints = {int(x) for x in db_excepted if str(x).lstrip('-').isdigit()}
-                    if user_id_int in db_excepted_ints:
-                        cur_set = set(CHAT_SETTINGS[chat_id].get("excepted_admins", []))
-                        cur_set.update(db_excepted_ints)
-                        CHAT_SETTINGS[chat_id]["excepted_admins"] = list(cur_set)
-                        return True
     except Exception:
         pass
 
@@ -680,9 +678,10 @@ async def check_can_setup_bot(
     if user_id == 777000:
         return False
 
-    # Lazy-hydrate authorized_admins & excepted_admins from MongoDB if absent from RAM
+    # Lazy-hydrate authorized_admins & chat settings once per chat if absent from RAM
     if user_id and int(user_id) not in (1087968824,) and MongoDBManager.is_connected():
         try:
+            await ensure_chat_settings_loaded(int(chat_id))
             db = MongoDBManager.get_database()
             if db is not None:
                 user_id_int = int(user_id)
@@ -693,18 +692,6 @@ async def check_can_setup_bot(
                     )
                     if auth_doc:
                         AUTHORIZED_ADMINS_CACHE[int(chat_id)][user_id_int] = auth_doc
-                if user_id_int not in {int(x) for x in CHAT_SETTINGS[chat_id].get("excepted_admins", []) if str(x).lstrip('-').isdigit()}:
-                    doc = await db.chat_settings.find_one(
-                        {"chat_id": int(chat_id)},
-                        {"reporting.excepted_admin_ids": 1, "custom_attributes.excepted_admins": 1, "_id": 0}
-                    )
-                    if doc:
-                        db_excepted = doc.get("reporting", {}).get("excepted_admin_ids", []) or doc.get("custom_attributes", {}).get("excepted_admins", [])
-                        db_excepted_ints = {int(x) for x in db_excepted if str(x).lstrip('-').isdigit()}
-                        if user_id_int in db_excepted_ints:
-                            cur_set = set(CHAT_SETTINGS[chat_id].get("excepted_admins", []))
-                            cur_set.update(db_excepted_ints)
-                            CHAT_SETTINGS[chat_id]["excepted_admins"] = list(cur_set)
         except Exception:
             pass
 
@@ -1397,6 +1384,275 @@ async def trigger_admin_alert(bot: Bot, message: Message, user: types.User, reas
 
 # _LAST_DM_SENT_TS: (chat_id, user_id) -> timestamp of last sent welcome DM to prevent duplicate sends
 _LAST_DM_SENT_TS: Dict[Tuple[int, int], float] = {}
+# _LAST_GROUP_WELCOME_TS / _LAST_GROUP_GOODBYE_TS: (chat_id, user_id) -> timestamp to deduplicate
+# small-group Message service updates vs large-group ChatMemberUpdated updates without cross-group leakage.
+_LAST_GROUP_WELCOME_TS: Dict[Tuple[int, int], float] = {}
+_LAST_GROUP_GOODBYE_TS: Dict[Tuple[int, int], float] = {}
+_PENDING_CAPTCHA_TASKS: Dict[Tuple[int, int], asyncio.Task] = {}
+
+
+def _render_welcome_goodbye_text(template: str, user: types.User, chat_title: str) -> str:
+    """Safely renders group Welcome/Goodbye templates with consistent placeholder support."""
+    full_name = user.full_name or user.first_name or f"User {user.id}"
+    safe_name = html.escape(full_name)
+    safe_first = html.escape(user.first_name or full_name)
+    safe_title = html.escape(chat_title or "this group")
+    uname = f"@{html.escape(user.username)}" if user.username else safe_name
+    return (
+        template
+        .replace("{mention}", user.mention_html())
+        .replace("{name}", safe_name)
+        .replace("{first_name}", safe_first)
+        .replace("{username}", uname)
+        .replace("{chat_title}", safe_title)
+        .replace("{group}", safe_title)
+        .replace("{id}", str(user.id))
+    )
+
+
+async def _send_html_with_plain_fallback(
+    bot: Bot,
+    chat_id: int,
+    html_text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    message_thread_id: Optional[int] = None,
+) -> Optional[types.Message]:
+    """Sends HTML text to a group and falls back to plain text if custom HTML tags are malformed."""
+    send_kwargs: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": ParseMode.HTML,
+        "disable_web_page_preview": True,
+    }
+    if reply_markup is not None:
+        send_kwargs["reply_markup"] = reply_markup
+    if message_thread_id:
+        send_kwargs["message_thread_id"] = message_thread_id
+    try:
+        return await bot.send_message(**send_kwargs)
+    except TelegramBadRequest:
+        try:
+            send_kwargs["text"] = re.sub(r"<[^>]+>", "", html_text)
+            send_kwargs["parse_mode"] = None
+            return await bot.send_message(**send_kwargs)
+        except Exception as e2:
+            print(f"[GROUP SEND ERROR] Plain fallback failed in chat {chat_id}: {e2}", flush=True)
+            return None
+    except Exception as e:
+        print(f"[GROUP SEND ERROR] Failed in chat {chat_id}: {e}", flush=True)
+        return None
+
+
+async def _send_group_welcome_message(
+    bot: Bot,
+    chat_id: int,
+    member: types.User,
+    chat_title: str,
+    settings: Dict[str, Any],
+    thread_id: Optional[int] = None,
+) -> None:
+    """Sends configured in-chat welcome greeting with per-chat clean_welcome and HTML fallback."""
+    if not settings.get("welcome_enabled"):
+        return
+    template = settings.get("welcome_msg", "👋 Welcome to <b>{chat_title}</b>, {mention}!")
+    if not template or not str(template).strip():
+        template = "👋 Welcome to <b>{chat_title}</b>, {mention}!"
+    formatted = _render_welcome_goodbye_text(str(template), member, chat_title)
+    last_msg_id = settings.get("_last_welcome_msg_id")
+    if settings.get("clean_welcome") and last_msg_id:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=last_msg_id)
+        except Exception:
+            pass
+    w_msg = await _send_html_with_plain_fallback(bot, chat_id, formatted, message_thread_id=thread_id)
+    if w_msg is not None:
+        settings["_last_welcome_msg_id"] = w_msg.message_id
+
+
+async def _captcha_timeout_worker(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    timeout_sec: int,
+    action: str,
+    prompt_msg_id: Optional[int],
+) -> None:
+    key = (chat_id, user_id)
+    try:
+        await asyncio.sleep(timeout_sec)
+        if _PENDING_CAPTCHA_TASKS.get(key) is not asyncio.current_task():
+            return
+        _PENDING_CAPTCHA_TASKS.pop(key, None)
+        if prompt_msg_id:
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=prompt_msg_id)
+            except Exception:
+                pass
+        try:
+            if action == "ban":
+                await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+            else:
+                await bot.ban_chat_member(chat_id=chat_id, user_id=user_id)
+                await bot.unban_chat_member(chat_id=chat_id, user_id=user_id)
+        except Exception:
+            pass
+    except asyncio.CancelledError:
+        pass
+
+
+def _schedule_captcha_timeout(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    settings: Dict[str, Any],
+    prompt_msg_id: Optional[int],
+) -> None:
+    key = (chat_id, user_id)
+    prev = _PENDING_CAPTCHA_TASKS.pop(key, None)
+    if prev and not prev.done():
+        prev.cancel()
+    timeout_sec = int(settings.get("captcha_timeout", 60) or 0)
+    if timeout_sec > 0:
+        action = str(settings.get("captcha_action", "kick") or "kick").lower()
+        _PENDING_CAPTCHA_TASKS[key] = asyncio.create_task(
+            _captcha_timeout_worker(bot, chat_id, user_id, timeout_sec, action, prompt_msg_id)
+        )
+
+
+async def _handle_member_join_actions(
+    bot: Bot,
+    chat_id: int,
+    member: types.User,
+    chat_title: str,
+    settings: Dict[str, Any],
+    thread_id: Optional[int] = None,
+) -> None:
+    """
+    Unified join handler shared across BOTH small-group Message.new_chat_members updates
+    and large-group ChatMemberUpdated updates (where Telegram omits new_chat_members).
+    Strictly deduplicated per (chat_id, user_id) so group isolation is 100% preserved.
+    """
+    if member.is_bot:
+        if settings.get("block_bots") and member.id != bot.id:
+            bot_action = settings.get("bot_action", "ban")
+            try:
+                if bot_action == "kick":
+                    await bot.ban_chat_member(chat_id=chat_id, user_id=member.id)
+                    await bot.unban_chat_member(chat_id=chat_id, user_id=member.id)
+                else:
+                    await bot.ban_chat_member(chat_id=chat_id, user_id=member.id)
+                METRICS["violations_handled"] += 1
+                METRICS["connected_channels_caught"] += 1
+                DatabaseService.log_moderation_background(
+                    chat_id=chat_id,
+                    admin_id=bot.id or 0,
+                    target_id=member.id,
+                    action=f"anti_bot_{bot_action}",
+                    reason="Automated Anti-Bot Protection",
+                )
+            except Exception:
+                pass
+        return
+
+    now_ts = time.time()
+    join_key = (chat_id, member.id)
+    if now_ts - _LAST_GROUP_WELCOME_TS.get(join_key, 0.0) < 30.0:
+        return
+    # Set synchronously BEFORE any await so concurrent service + chat_member updates never double-fire
+    _LAST_GROUP_WELCOME_TS[join_key] = now_ts
+
+    if member.username:
+        USERNAME_CACHE[member.username.lower()] = (member.id, member.full_name)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    mem_data = ACCEPTED_MEMBERS_CACHE.get(member.id, {})
+    existing_cids = list(mem_data.get("chat_ids", []))
+    if chat_id not in existing_cids:
+        existing_cids.append(chat_id)
+    existing_titles = list(mem_data.get("chat_titles", []))
+    if chat_title not in existing_titles:
+        existing_titles.append(chat_title)
+
+    ACCEPTED_MEMBERS_CACHE[member.id] = {
+        "user_id": member.id,
+        "first_name": member.first_name or "",
+        "last_name": member.last_name or None,
+        "username": member.username.lower() if member.username else None,
+        "full_name": member.full_name or member.first_name or f"User {member.id}",
+        "chat_ids": existing_cids,
+        "chat_titles": existing_titles,
+        "first_accepted_at": mem_data.get("first_accepted_at", now_iso),
+        "last_accepted_at": now_iso,
+        "accept_count": mem_data.get("accept_count", 0) + 1,
+        "status": "active",
+    }
+    DatabaseService.record_accepted_member_background(
+        user_id=member.id,
+        first_name=member.first_name or "",
+        last_name=member.last_name,
+        username=member.username,
+        full_name=member.full_name or member.first_name or f"User {member.id}",
+        chat_id=chat_id,
+        chat_title=chat_title,
+    )
+
+    # Dispatch Private DM welcome (already deduplicated per (chat_id, user_id))
+    await dispatch_private_welcome_dm(bot, chat_id, member, chat_title, settings)
+
+    # Captcha Verification
+    c_mode = settings.get("captcha_mode", "off")
+    if c_mode != "off":
+        try:
+            await bot.restrict_chat_member(
+                chat_id=chat_id,
+                user_id=member.id,
+                permissions=ChatPermissions(can_send_messages=False),
+            )
+        except Exception:
+            pass
+        verify_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🤖 Click to Verify You're Human", callback_data=f"captcha:verify:{chat_id}:{member.id}")]
+        ])
+        cap_msg = await _send_html_with_plain_fallback(
+            bot,
+            chat_id,
+            f"👋 Welcome {member.mention_html()}!\n"
+            f"⚠️ <b>Verification Required:</b> Please tap below to unlock chat privileges.",
+            reply_markup=verify_kb,
+            message_thread_id=thread_id,
+        )
+        _schedule_captcha_timeout(bot, chat_id, member.id, settings, cap_msg.message_id if cap_msg else None)
+
+    # Group Welcome Message
+    await _send_group_welcome_message(bot, chat_id, member, chat_title, settings, thread_id=thread_id)
+
+
+async def _handle_member_leave_actions(
+    bot: Bot,
+    chat_id: int,
+    member: types.User,
+    chat_title: str,
+    settings: Dict[str, Any],
+    thread_id: Optional[int] = None,
+) -> None:
+    """Unified leave handler for Goodbye messages across small and large groups."""
+    if not member or member.is_bot or not settings.get("goodbye_enabled"):
+        return
+    now_ts = time.time()
+    leave_key = (chat_id, member.id)
+    if now_ts - _LAST_GROUP_GOODBYE_TS.get(leave_key, 0.0) < 30.0:
+        return
+    _LAST_GROUP_GOODBYE_TS[leave_key] = now_ts
+    # Cancel any pending captcha timeout if member left early
+    cap_task = _PENDING_CAPTCHA_TASKS.pop(leave_key, None)
+    if cap_task and not cap_task.done():
+        cap_task.cancel()
+
+    template = settings.get("goodbye_msg", "👋 Goodbye, {mention}!")
+    if not template or not str(template).strip():
+        template = "👋 Goodbye, {mention}!"
+    formatted = _render_welcome_goodbye_text(str(template), member, chat_title)
+    await _send_html_with_plain_fallback(bot, chat_id, formatted, message_thread_id=thread_id)
 
 
 async def dispatch_private_welcome_dm(
@@ -1497,134 +1753,18 @@ async def handle_service_messages(message: Message, bot: Bot) -> None:
     chat_id = message.chat.id
     if message.chat and message.chat.title:
         CHAT_TITLES[chat_id] = message.chat.title
-    settings = CHAT_SETTINGS[chat_id]
+    settings = await ensure_chat_settings_loaded(chat_id)
+    chat_title = CHAT_TITLES.get(chat_id) or (message.chat.title if message.chat else f"Group {chat_id}")
+    thread_id = getattr(message, "message_thread_id", None)
 
-    # 1. Anti-Bot Auto-Ban / Auto-Kick: Instantly penalize newly added bot
-    if settings.get("block_bots") and message.new_chat_members:
-        bot_id = bot.id
-        bot_action = settings.get("bot_action", "ban")
-        for member in message.new_chat_members:
-            if member.is_bot and member.id != bot_id:
-                try:
-                    if bot_action == "kick":
-                        await bot.ban_chat_member(chat_id=chat_id, user_id=member.id)
-                        await bot.unban_chat_member(chat_id=chat_id, user_id=member.id)
-                    else:
-                        await bot.ban_chat_member(chat_id=chat_id, user_id=member.id)
-                    METRICS["violations_handled"] += 1
-                    METRICS["connected_channels_caught"] += 1
-                    DatabaseService.log_moderation_background(
-                        chat_id=chat_id,
-                        admin_id=bot_id,
-                        target_id=member.id,
-                        action=f"anti_bot_{bot_action}",
-                        reason="Automated Anti-Bot Protection"
-                    )
-                except Exception:
-                    pass
-
-    # 2. Welcome Greetings & Captcha Verification
+    # 1 & 2. Anti-Bot, Welcome Greetings, Private DM & Captcha Verification (deduplicated with chat_member)
     if message.new_chat_members:
         for member in message.new_chat_members:
-            if member.is_bot:
-                continue
+            await _handle_member_join_actions(bot, chat_id, member, chat_title, settings, thread_id=thread_id)
 
-            chat_title = CHAT_TITLES.get(chat_id) or (message.chat.title if message.chat else f"Group {chat_id}")
-            now_iso = datetime.now(timezone.utc).isoformat()
-
-            # Record member in unified accepted members registry
-            mem_data = ACCEPTED_MEMBERS_CACHE.get(member.id, {})
-            existing_cids = list(mem_data.get("chat_ids", []))
-            if chat_id not in existing_cids:
-                existing_cids.append(chat_id)
-            existing_titles = list(mem_data.get("chat_titles", []))
-            if chat_title not in existing_titles:
-                existing_titles.append(chat_title)
-
-            ACCEPTED_MEMBERS_CACHE[member.id] = {
-                "user_id": member.id,
-                "first_name": member.first_name or "",
-                "last_name": member.last_name or None,
-                "username": member.username.lower() if member.username else None,
-                "full_name": member.full_name or member.first_name or f"User {member.id}",
-                "chat_ids": existing_cids,
-                "chat_titles": existing_titles,
-                "first_accepted_at": mem_data.get("first_accepted_at", now_iso),
-                "last_accepted_at": now_iso,
-                "accept_count": mem_data.get("accept_count", 0) + 1,
-                "status": "active"
-            }
-            DatabaseService.record_accepted_member_background(
-                user_id=member.id,
-                first_name=member.first_name or "",
-                last_name=member.last_name,
-                username=member.username,
-                full_name=member.full_name or member.first_name or f"User {member.id}",
-                chat_id=chat_id,
-                chat_title=chat_title
-            )
-
-            # Dispatch Private DM welcome (always attempts direct delivery)
-            await dispatch_private_welcome_dm(bot, chat_id, member, chat_title, settings)
-
-            # Captcha Verification
-            c_mode = settings.get("captcha_mode", "off")
-            if c_mode != "off":
-                try:
-                    await bot.restrict_chat_member(
-                        chat_id=chat_id,
-                        user_id=member.id,
-                        permissions=ChatPermissions(can_send_messages=False)
-                    )
-                except Exception:
-                    pass
-                verify_kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="🤖 Click to Verify You're Human", callback_data=f"captcha:verify:{chat_id}:{member.id}")]
-                ])
-                try:
-                    await message.answer(
-                        f"👋 Welcome {member.mention_html()}!\n"
-                        f"⚠️ <b>Verification Required:</b> Please tap below to unlock chat privileges.",
-                        reply_markup=verify_kb,
-                        parse_mode=ParseMode.HTML
-                    )
-                except Exception:
-                    pass
-
-            # Welcome Message
-            if settings.get("welcome_enabled"):
-                chat_title = CHAT_TITLES.get(chat_id, "this group")
-                template = settings.get("welcome_msg", "👋 Welcome to <b>{chat_title}</b>, {mention}!")
-                formatted = template.replace("{mention}", member.mention_html()) \
-                                    .replace("{name}", html.escape(member.full_name)) \
-                                    .replace("{chat_title}", html.escape(chat_title)) \
-                                    .replace("{id}", str(member.id))
-                try:
-                    last_msg_id = settings.get("_last_welcome_msg_id")
-                    if settings.get("clean_welcome") and last_msg_id:
-                        try:
-                            await bot.delete_message(chat_id=chat_id, message_id=last_msg_id)
-                        except Exception:
-                            pass
-                    w_msg = await message.answer(formatted, parse_mode=ParseMode.HTML)
-                    settings["_last_welcome_msg_id"] = w_msg.message_id
-                except Exception:
-                    pass
-
-    # 3. Goodbye Message
-    if message.left_chat_member and settings.get("goodbye_enabled"):
-        member = message.left_chat_member
-        if not member.is_bot:
-            chat_title = CHAT_TITLES.get(chat_id, "this group")
-            template = settings.get("goodbye_msg", "👋 Goodbye, {mention}!")
-            formatted = template.replace("{mention}", member.mention_html()) \
-                                .replace("{name}", html.escape(member.full_name)) \
-                                .replace("{chat_title}", html.escape(chat_title)) \
-                                .replace("{id}", str(member.id))
-            try:
-                await message.answer(formatted, parse_mode=ParseMode.HTML)
-            except Exception:
-                pass
+    # 3. Goodbye Message (deduplicated with chat_member)
+    if message.left_chat_member:
+        await _handle_member_leave_actions(bot, chat_id, message.left_chat_member, chat_title, settings, thread_id=thread_id)
 
     # 4. Service Message Cleanup
     if settings.get("clean_service_messages", True):
@@ -1662,7 +1802,7 @@ async def handle_chat_join_request(request: ChatJoinRequest, bot: Bot) -> None:
         CHAT_TITLES[chat_id] = request.chat.title
 
     chat_title = await get_cached_chat_title(bot, chat_id)
-    settings = CHAT_SETTINGS[chat_id]
+    settings = await ensure_chat_settings_loaded(chat_id)
     now_iso = datetime.now(timezone.utc).isoformat()
 
     # 1. Update in-memory unified global accepted members cache (0ms lookup)
@@ -1712,25 +1852,11 @@ async def handle_chat_join_request(request: ChatJoinRequest, bot: Bot) -> None:
             METRICS["violations_handled"] += 1
             print(f"[APPROVAL] Auto-approved join request for user {user.id} (@{user.username}) in chat {chat_id}", flush=True)
 
-            # Optional In-Chat welcome greeting dispatch
-            if settings.get("welcome_enabled"):
-                template = settings.get("welcome_msg", "👋 Welcome to <b>{chat_title}</b>, {mention}!")
-                formatted = template.replace("{mention}", user.mention_html()) \
-                                    .replace("{name}", html.escape(user.full_name)) \
-                                    .replace("{chat_title}", html.escape(chat_title)) \
-                                    .replace("{id}", str(user.id))
-                try:
-                    if settings.get("clean_welcome"):
-                        last_msg_id = settings.get("_last_welcome_msg_id")
-                        if last_msg_id:
-                            try:
-                                await bot.delete_message(chat_id=chat_id, message_id=last_msg_id)
-                            except Exception:
-                                pass
-                    w_msg = await bot.send_message(chat_id=chat_id, text=formatted, parse_mode=ParseMode.HTML)
-                    settings["_last_welcome_msg_id"] = w_msg.message_id
-                except Exception as we:
-                    print(f"[APPROVAL NOTICE] Welcome message dispatch error: {we}", flush=True)
+            # Mark join handled so follow-up chat_member / new_chat_members update doesn't send duplicate welcome
+            _LAST_GROUP_WELCOME_TS[(chat_id, user.id)] = time.time()
+
+            # Optional In-Chat welcome greeting dispatch (with clean_welcome & HTML plain fallback)
+            await _send_group_welcome_message(bot, chat_id, user, chat_title, settings)
 
             # Security audit log dispatch
             log_chan = settings.get("log_channel") or settings.get("log_channel_id")
@@ -1762,16 +1888,19 @@ async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot) -> Non
 @router.chat_member()
 async def handle_chat_member_updated(event: types.ChatMemberUpdated, bot: Bot) -> None:
     """
-    Handles member status transitions (such as manual join request approval by admin).
-    Guarantees that manual approvals are also captured into the global accepted members registry
-    and receive their Private DM welcome greeting.
+    Handles member status transitions in groups of ANY size (including large supergroups
+    where Telegram omits Message.new_chat_members / left_chat_member service messages).
+    Covers: group welcome, private DM welcome, captcha, anti-bot, goodbye, and admin cache invalidation.
     """
-    if event.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if not event.chat or event.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
 
     chat_id = event.chat.id
+    if event.chat.title:
+        CHAT_TITLES[chat_id] = event.chat.title
+
     user = event.new_chat_member.user
-    if not user or user.is_bot:
+    if not user:
         return
 
     old_status = event.old_chat_member.status if event.old_chat_member else None
@@ -1780,56 +1909,31 @@ async def handle_chat_member_updated(event: types.ChatMemberUpdated, bot: Bot) -
     # Always refresh admin cache when role/anonymous rights change; revoke MANAGER auth on demotion/removal
     was_tg_admin = old_status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
     is_now_tg_admin = new_status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
-    if was_tg_admin or is_now_tg_admin or old_status != new_status:
+    if (not user.is_bot) and (was_tg_admin or is_now_tg_admin or old_status != new_status):
         AUTH_SERVICE.invalidate_admin_cache(chat_id, user.id)
-    if was_tg_admin and not is_now_tg_admin:
+    if (not user.is_bot) and was_tg_admin and not is_now_tg_admin:
         AUTH_SERVICE.revoke_authorized_admin_local_and_db(chat_id, user.id)
 
-    # Check transition to MEMBER or RESTRICTED from non-member
-    was_member = old_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
-    is_now_member = new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.RESTRICTED)
+    # Accurately distinguish true membership (RESTRICTED with is_member=True is still a member, e.g. unmute!)
+    old_is_restricted_member = (
+        old_status == ChatMemberStatus.RESTRICTED
+        and getattr(event.old_chat_member, "is_member", True) is True
+    )
+    new_is_restricted_member = (
+        new_status == ChatMemberStatus.RESTRICTED
+        and getattr(event.new_chat_member, "is_member", True) is True
+    )
+    was_member = old_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or old_is_restricted_member
+    is_now_member = new_status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR) or new_is_restricted_member
 
     if not was_member and is_now_member:
-        # User joined or had their join request approved
-        chat_title = await get_cached_chat_title(bot, chat_id)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        settings = CHAT_SETTINGS[chat_id]
-
-        mem_data = ACCEPTED_MEMBERS_CACHE.get(user.id, {})
-        existing_cids = list(mem_data.get("chat_ids", []))
-        if chat_id not in existing_cids:
-            existing_cids.append(chat_id)
-        existing_titles = list(mem_data.get("chat_titles", []))
-        if chat_title not in existing_titles:
-            existing_titles.append(chat_title)
-
-        ACCEPTED_MEMBERS_CACHE[user.id] = {
-            "user_id": user.id,
-            "first_name": user.first_name or "",
-            "last_name": user.last_name or None,
-            "username": user.username.lower() if user.username else None,
-            "full_name": user.full_name or user.first_name or f"User {user.id}",
-            "chat_ids": existing_cids,
-            "chat_titles": existing_titles,
-            "first_accepted_at": mem_data.get("first_accepted_at", now_iso),
-            "last_accepted_at": now_iso,
-            "accept_count": mem_data.get("accept_count", 0) + 1,
-            "status": "active"
-        }
-
-        # Background persistence
-        DatabaseService.record_accepted_member_background(
-            user_id=user.id,
-            first_name=user.first_name or "",
-            last_name=user.last_name,
-            username=user.username,
-            full_name=user.full_name or user.first_name or f"User {user.id}",
-            chat_id=chat_id,
-            chat_title=chat_title
-        )
-
-        # Send private DM welcome if enabled (always attempts direct delivery)
-        await dispatch_private_welcome_dm(bot, chat_id, user, chat_title, settings)
+        chat_title = CHAT_TITLES.get(chat_id) or await get_cached_chat_title(bot, chat_id)
+        settings = await ensure_chat_settings_loaded(chat_id)
+        await _handle_member_join_actions(bot, chat_id, user, chat_title, settings)
+    elif was_member and not is_now_member:
+        chat_title = CHAT_TITLES.get(chat_id) or await get_cached_chat_title(bot, chat_id)
+        settings = await ensure_chat_settings_loaded(chat_id)
+        await _handle_member_leave_actions(bot, chat_id, user, chat_title, settings)
 
 
 # ==============================================================================
@@ -2001,17 +2105,17 @@ def _render_profile_reply_template(template: str, user: types.User, chat_title: 
 
 
 async def get_profile_exemption_cached(chat_id: int, user_id: int) -> Dict[str, Any]:
-    """Returns group-specific profile exemption record from RAM cache with lazy MongoDB fallback."""
+    """Returns group-specific profile exemption record from RAM cache with full-chat MongoDB hydration."""
     chat_map = PROFILE_EXEMPTIONS_CACHE.get(chat_id)
     if chat_map and user_id in chat_map:
         return chat_map[user_id]
     if chat_id not in _HYDRATED_EXEMPTION_CHATS and MongoDBManager.is_connected():
         _HYDRATED_EXEMPTION_CHATS.add(chat_id)
         try:
-            doc = await DatabaseService.get_profile_exemption(chat_id, user_id)
-            if doc:
-                PROFILE_EXEMPTIONS_CACHE[chat_id][user_id] = doc
-                return doc
+            await DatabaseService.hydrate_chat_profile_exemptions(chat_id, PROFILE_EXEMPTIONS_CACHE)
+            rec = PROFILE_EXEMPTIONS_CACHE.get(chat_id, {}).get(user_id)
+            if rec:
+                return rec
         except Exception:
             pass
     return {"exempt_media": False, "exempt_bio_links": False, "exempt_connected_channel": False}
@@ -2257,6 +2361,23 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
     - Message Length limits
     - Custom keyword filters & @admin summon alerts
     """
+    chat_id = message.chat.id
+    if message.chat and message.chat.title:
+        CHAT_TITLES[chat_id] = message.chat.title
+    settings = await ensure_chat_settings_loaded(chat_id)
+
+    # 0. Block messages sent on behalf of external channels when block_channels is enabled
+    # (Telegram delivers channel-sender messages with from_user=@Channel_Bot is_bot=True)
+    if (
+        message.sender_chat
+        and int(message.sender_chat.id) != int(chat_id)
+        and not getattr(message, "is_automatic_forward", False)
+        and settings.get("block_channels")
+    ):
+        METRICS["violations_handled"] += 1
+        await wipe_trigger(message)
+        return
+
     user = message.from_user
     if not user or user.is_bot:
         return
@@ -2268,10 +2389,6 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
         r_user = message.reply_to_message.from_user
         USERNAME_CACHE[r_user.username.lower()] = (r_user.id, r_user.full_name)
 
-    chat_id = message.chat.id
-    if message.chat and message.chat.title:
-        CHAT_TITLES[chat_id] = message.chat.title
-    settings = CHAT_SETTINGS[chat_id]
     is_admin = await check_admin_rights(bot, chat_id, user.id)
 
     # 1. Blacklist Check
@@ -2391,19 +2508,19 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
                 await issue_warn_and_notify(bot, chat_id, user, bot.id, "Sent blocked media")
             return
 
-    # 6. Link Interceptions
+    # 6. Link Interceptions (check BOTH message.entities and message.caption_entities so /free never exempts links!)
     has_link = False
     is_channel_link = False
     is_tg_link = False
-    if message.entities:
-        for entity in message.entities:
-            if entity.type in ("url", "text_link"):
-                has_link = True
-                url_val = entity.url or ""
-                if "t.me" in url_val.lower() or "telegram.me" in url_val.lower():
-                    is_tg_link = True
-            elif entity.type == "mention":
-                is_channel_link = True
+    all_entities = list(message.entities or ()) + list(message.caption_entities or ())
+    for entity in all_entities:
+        if entity.type in ("url", "text_link"):
+            has_link = True
+            url_val = entity.url or ""
+            if "t.me" in url_val.lower() or "telegram.me" in url_val.lower() or "telegram.dog" in url_val.lower():
+                is_tg_link = True
+        elif entity.type == "mention":
+            is_channel_link = True
 
     raw_text = message.text or message.caption or ""
     if not has_link and raw_text:
@@ -3771,8 +3888,8 @@ def _get_filtered_exempted_items(chat_id: int, viewer_id: int = 0) -> Tuple[List
 
 def format_exemptmembers_text(chat_title: str, s: Dict[str, Any], chat_id: int, page: int = 0, viewer_id: int = 0) -> str:
     items, query_str = _get_filtered_exempted_items(chat_id, viewer_id)
-    ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "both")
-    type_labels = {"both": "Bio + Channel", "bio": "Bio + Channel", "media": "Media Only", "channel": "Connected Channel Only"}
+    ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "bio")
+    type_labels = {"both": "Media + Bio", "bio": "Bio (Links + Channel)", "media": "Media Only", "channel": "Bio (Links + Channel)"}
     page_size = 5
     total_pages = max(1, (len(items) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
@@ -3807,7 +3924,7 @@ def format_exemptmembers_text(chat_title: str, s: Dict[str, Any], chat_id: int, 
 def generate_exemptmembers_keyboard(chat_id: int, is_dm: bool = False, page: int = 0, viewer_id: int = 0) -> InlineKeyboardMarkup:
     prefix = "dm:" if is_dm else "set:"
     items, query_str = _get_filtered_exempted_items(chat_id, viewer_id)
-    ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "both")
+    ex_type = EXEMPT_DEFAULT_TYPE.get((viewer_id, chat_id), "bio")
     page_size = 5
     total_pages = max(1, (len(items) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
@@ -3816,9 +3933,9 @@ def generate_exemptmembers_keyboard(chat_id: int, is_dm: bool = False, page: int
 
     rows: List[List[InlineKeyboardButton]] = [
         [
-            InlineKeyboardButton(text=("✅ " if ex_type == "both" else "") + "Both", callback_data=f"{prefix}extype:both:{chat_id}"),
-            InlineKeyboardButton(text=("✅ " if ex_type == "bio" else "") + "Bio Only", callback_data=f"{prefix}extype:bio:{chat_id}"),
-            InlineKeyboardButton(text=("✅ " if ex_type == "channel" else "") + "Channel Only", callback_data=f"{prefix}extype:channel:{chat_id}"),
+            InlineKeyboardButton(text=("✅ " if ex_type == "media" else "") + "📸 Media", callback_data=f"{prefix}extype:media:{chat_id}"),
+            InlineKeyboardButton(text=("✅ " if ex_type in ("bio", "channel") else "") + "🔗 Bio", callback_data=f"{prefix}extype:bio:{chat_id}"),
+            InlineKeyboardButton(text=("✅ " if ex_type == "both" else "") + "🛡️ Both", callback_data=f"{prefix}extype:both:{chat_id}"),
         ],
         [
             InlineKeyboardButton(text="➕ Add Exemption", callback_data=f"{prefix}cust:exadd:{chat_id}"),
@@ -5773,6 +5890,8 @@ async def handle_dm_main_menu(query: CallbackQuery, bot: Bot) -> None:
     """Returns to the Private DM Welcome Card from any submenu."""
     if query.message and getattr(query, "from_user", None):
         LAST_DM_SETTINGS_MSG[query.from_user.id] = query.message.message_id
+        PENDING_CUSTOM_INPUT.pop(query.from_user.id, None)
+        PENDING_CUSTOM_WARN.pop(query.from_user.id, None)
     bot_user = await bot.get_me()
     welcome_text = (
         "👋 <b>Hello!</b>\n"
@@ -5837,6 +5956,8 @@ async def handle_dm_manage_settings(query: CallbackQuery, bot: Bot) -> None:
         return
 
     LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
+    PENDING_CUSTOM_INPUT.pop(user_id, None)
+    PENDING_CUSTOM_WARN.pop(user_id, None)
 
     authorized_chats = []
     known_cids = await _discover_known_group_ids()
@@ -5901,6 +6022,9 @@ async def handle_dm_select_group(query: CallbackQuery, bot: Bot) -> None:
     chat_id = int(query.data.split(":")[1])
     user_id = query.from_user.id
     LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
+    PENDING_CUSTOM_INPUT.pop(user_id, None)
+    PENDING_CUSTOM_WARN.pop(user_id, None)
+    await ensure_chat_settings_loaded(chat_id)
 
     chat_title = await get_cached_chat_title(bot, chat_id)
     if await check_can_setup_bot(bot, chat_id, user_id, is_dm=True):
@@ -5992,8 +6116,9 @@ async def handle_dm_help_callback(query: CallbackQuery) -> None:
         "• <code>/addexcept</code> - Designate admin to receive confidential reports\n"
         "• <code>/remexcept</code> - Remove admin from report recipients\n"
         "• <code>/excepted</code> - List currently configured Excepted Admins\n"
-        "• <code>/free</code>, <code>/freebio</code>, <code>/freechannel</code> - Exempt member from profile checks\n"
-        "• <code>/unfree</code>, <code>/unfreebio</code>, <code>/unfreechannel</code>, <code>/freelist</code> - Manage profile exemptions\n"
+        "• <code>/free</code> - Allow member to send stickers &amp; media (except links)\n"
+        "• <code>/free bio</code> - Exempt member from bio links &amp; connected channel checks\n"
+        "• <code>/unfree</code>, <code>/unfree bio</code>, <code>/freelist</code> - Remove or list exemptions\n"
         "• <code>/addadmin</code>, <code>/remadmin</code>, <code>/adminlist</code> - Manage group Authorized Admins\n\n"
         f"<i>Engine loop: <code>{LOOP_ENGINE}</code> | Sub-second latency active.</i>"
     )
@@ -6302,9 +6427,10 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.answer("❌ Only the Chat Owner, Anonymous Admins, or Excepted Admins can configure settings.", show_alert=True)
             return
 
-    s = CHAT_SETTINGS[chat_id]
     if is_dm and query.message:
         LAST_DM_SETTINGS_MSG[user_id] = query.message.message_id
+    await ensure_chat_settings_loaded(chat_id)
+    s = CHAT_SETTINGS[chat_id]
     chat_title = await get_cached_chat_title(bot, chat_id)
 
     # 1. Open Here (Group inline expansion)
@@ -6335,6 +6461,9 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 
     # 3. Page Flipping (Page 1 <-> Page 2)
     if action == "page":
+        if is_dm:
+            PENDING_CUSTOM_INPUT.pop(user_id, None)
+            PENDING_CUSTOM_WARN.pop(user_id, None)
         text = format_settings_hub_text(chat_title)
         if subname == "2":
             kb = generate_settings_page2_keyboard(chat_id, is_dm=is_dm)
@@ -6803,7 +6932,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 
     # 5. Generic Boolean Toggle
     if action == "toggle":
-        s[key] = not s.get(key, False)
+        s[key] = not s.get(key, DEFAULT_CHAT_CONFIG.get(key, False))
         DatabaseService.save_settings_background(chat_id, chat_title, s)
         text, kb = render_submenu(subname, chat_title, s, chat_id, is_dm)
         try:
@@ -6877,7 +7006,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         return
 
     if action == "extype":
-        EXEMPT_DEFAULT_TYPE[(user_id, chat_id)] = key if key in ("both", "bio", "channel") else "both"
+        EXEMPT_DEFAULT_TYPE[(user_id, chat_id)] = key if key in ("both", "bio", "media") else "bio"
         text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=0, viewer_id=user_id)
         kb = generate_exemptmembers_keyboard(chat_id, is_dm=is_dm, page=0, viewer_id=user_id)
         try:
@@ -6923,13 +7052,14 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     if action == "exmemtype":
         rec = PROFILE_EXEMPTIONS_CACHE.get(chat_id, {}).get(target_uid)
         if rec:
-            fb, fc = bool(rec.get("exempt_bio_links")), bool(rec.get("exempt_connected_channel"))
-            if fb and fc:
-                rec["exempt_bio_links"], rec["exempt_connected_channel"] = True, False
-            elif fb and not fc:
-                rec["exempt_bio_links"], rec["exempt_connected_channel"] = False, True
+            has_m = bool(rec.get("exempt_media"))
+            has_b = bool(rec.get("exempt_bio_links")) or bool(rec.get("exempt_connected_channel"))
+            if has_m and has_b:
+                rec["exempt_media"], rec["exempt_bio_links"], rec["exempt_connected_channel"] = True, False, False
+            elif has_m and not has_b:
+                rec["exempt_media"], rec["exempt_bio_links"], rec["exempt_connected_channel"] = False, True, True
             else:
-                rec["exempt_bio_links"], rec["exempt_connected_channel"] = True, True
+                rec["exempt_media"], rec["exempt_bio_links"], rec["exempt_connected_channel"] = True, True, True
             rec["updated_at"] = datetime.now(timezone.utc).isoformat()
             DatabaseService.upsert_profile_exemption_background(rec)
         text = format_exemptmembers_text(chat_title, s, chat_id=chat_id, page=target_len, viewer_id=user_id)
@@ -7592,6 +7722,10 @@ async def handle_captcha_verify(query: CallbackQuery, bot: Bot) -> None:
     if query.from_user.id != target_user_id:
         await query.answer("⚠️ This verification button is only for the newly joined member!", show_alert=True)
         return
+
+    cap_task = _PENDING_CAPTCHA_TASKS.pop((target_chat_id, target_user_id), None)
+    if cap_task and not cap_task.done():
+        cap_task.cancel()
 
     # Unrestrict member privileges
     try:
@@ -8343,12 +8477,14 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
 
             if subname == "exadd":
                 cur_rec = await get_profile_exemption_cached(chat_id, t_id)
-                mode = EXEMPT_DEFAULT_TYPE.get((user_id, chat_id), "both")
+                mode = EXEMPT_DEFAULT_TYPE.get((user_id, chat_id), "bio")
+                fm = bool(cur_rec.get("exempt_media", False)) or (mode in ("both", "media"))
                 fb = bool(cur_rec.get("exempt_bio_links", False)) or (mode in ("both", "bio"))
-                fc = bool(cur_rec.get("exempt_connected_channel", False)) or (mode in ("both", "channel"))
+                fc = bool(cur_rec.get("exempt_connected_channel", False)) or (mode in ("both", "bio", "channel"))
                 rec = {
                     "chat_id": chat_id,
                     "user_id": t_id,
+                    "exempt_media": fm,
                     "exempt_bio_links": fb,
                     "exempt_connected_channel": fc,
                     "granted_by": user_id,
@@ -8994,8 +9130,9 @@ async def handle_help(message: Message, bot: Bot) -> None:
         "• <code>/addexcept</code> - Designate admin to receive confidential reports\n"
         "• <code>/remexcept</code> - Remove admin from report recipients\n"
         "• <code>/excepted</code> - List currently configured Excepted Admins\n"
-        "• <code>/free</code>, <code>/freebio</code>, <code>/freechannel</code> - Exempt member from profile checks\n"
-        "• <code>/unfree</code>, <code>/unfreebio</code>, <code>/unfreechannel</code>, <code>/freelist</code> - Manage profile exemptions\n"
+        "• <code>/free</code> - Allow member to send stickers &amp; media (except links)\n"
+        "• <code>/free bio</code> - Exempt member from bio links &amp; connected channel checks\n"
+        "• <code>/unfree</code>, <code>/unfree bio</code>, <code>/freelist</code> - Remove or list exemptions\n"
         "• <code>/addadmin</code>, <code>/remadmin</code>, <code>/adminlist</code> - Manage group Authorized Admins\n\n"
         f"<i>Engine loop: <code>{LOOP_ENGINE}</code> | Sub-second latency active.</i>"
     )
@@ -9644,7 +9781,7 @@ def _extract_free_scope_and_target_args(raw_args: Optional[str]) -> Tuple[str, s
     return scope, " ".join(remaining)
 
 
-@router.message(Command("free", "freebio", "freechannel", "unfree", "unfreebio", "unfreechannel"))
+@router.message(Command("free", "unfree"))
 async def handle_profile_exemption_commands(message: Message, command: CommandObject, bot: Bot) -> None:
     await wipe_trigger(message)
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
@@ -9676,7 +9813,7 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
         await send_ephemeral(
             message,
             f"⚠️ <b>Usage:</b> Reply to a member's message or specify <code>@username</code> / user ID:\n"
-            f"• <code>/{cmd_name}</code> (stickers, images &amp; media)\n"
+            f"• <code>/{cmd_name}</code> (stickers, images &amp; media — except links)\n"
             f"• <code>/{cmd_name} bio</code> (bio links &amp; connected channel)",
         )
         return
@@ -9692,10 +9829,6 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
             free_channel = True
         else:
             free_media = True
-    elif cmd_name == "freebio":
-        free_bio = True
-    elif cmd_name == "freechannel":
-        free_channel = True
     elif cmd_name == "unfree":
         if scope_arg == "bio":
             free_bio = False
@@ -9704,10 +9837,6 @@ async def handle_profile_exemption_commands(message: Message, command: CommandOb
             free_media = False
             free_bio = False
             free_channel = False
-    elif cmd_name == "unfreebio":
-        free_bio = False
-    elif cmd_name == "unfreechannel":
-        free_channel = False
 
     now_iso = datetime.now(timezone.utc).isoformat()
     granted_by = user_id if (user_id and user_id != 1087968824) else None
@@ -10044,9 +10173,7 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="remexcept", description="Remove admin from report recipients"),
         BotCommand(command="excepted", description="List excepted report admins"),
         BotCommand(command="free", description="Exempt user media (/free bio for bio & channel)"),
-        BotCommand(command="freebio", description="Exempt member from Bio Links check"),
-        BotCommand(command="freechannel", description="Exempt member from Connected Channel check"),
-        BotCommand(command="unfree", description="Remove media or bio/channel exemptions"),
+        BotCommand(command="unfree", description="Remove media or bio exemptions"),
         BotCommand(command="freelist", description="List exempted members"),
         BotCommand(command="addadmin", description="Authorize a Telegram admin for MANAGER"),
         BotCommand(command="remadmin", description="Revoke MANAGER admin authorization"),
@@ -10331,10 +10458,13 @@ async def resource_optimizer_worker() -> None:
                 for k in sorted_keys[8000:]:
                     ACCEPTED_MEMBERS_CACHE.pop(k, None)
 
-            # 5E. Clean stale _LAST_DM_SENT_TS entries (>300s) & prune idle Mention-All states
+            # 5E. Clean stale _LAST_DM_SENT_TS / _LAST_GROUP_WELCOME_TS / _LAST_GROUP_GOODBYE_TS (>300s) & prune idle Mention-All states
             stale_dm_keys = [k for k, ts in list(_LAST_DM_SENT_TS.items()) if now_ts - ts > 300]
             for k in stale_dm_keys:
                 _LAST_DM_SENT_TS.pop(k, None)
+            for ts_map in (_LAST_GROUP_WELCOME_TS, _LAST_GROUP_GOODBYE_TS):
+                for k in [k for k, ts in list(ts_map.items()) if now_ts - ts > 300]:
+                    ts_map.pop(k, None)
             MENTION_MANAGER.prune_idle_states(max_entries=1000)
 
             # 6. HARD 500MB RAM CIRCUIT BREAKER TIER CHECKS:
@@ -10361,6 +10491,8 @@ async def resource_optimizer_worker() -> None:
                 PENDING_MENTION_CONFIRM.clear()
                 LAST_DM_SETTINGS_MSG.clear()
                 _LAST_DM_SENT_TS.clear()
+                _LAST_GROUP_WELCOME_TS.clear()
+                _LAST_GROUP_GOODBYE_TS.clear()
                 CHAT_TITLES.clear()
 
             if rss_mb > 420.0:
@@ -10375,6 +10507,8 @@ async def resource_optimizer_worker() -> None:
                 PENDING_MENTION_CONFIRM.clear()
                 LAST_DM_SETTINGS_MSG.clear()
                 _LAST_DM_SENT_TS.clear()
+                _LAST_GROUP_WELCOME_TS.clear()
+                _LAST_GROUP_GOODBYE_TS.clear()
                 CHAT_TITLES.clear()
                 print(f"[CIRCUIT BREAKER] Hard memory guard active at {rss_mb}MB. Trimmed disposable caches to protect container.")
 
@@ -11162,6 +11296,7 @@ async def main() -> None:
     await MongoDBManager.connect()
     if MongoDBManager.is_connected():
         await DatabaseService.hydrate_settings_cache(CHAT_SETTINGS, CHAT_TITLES)
+        _HYDRATED_SETTINGS_CHATS.update(CHAT_SETTINGS.keys())
         await DatabaseService.hydrate_warn_cache(WARN_CACHE, WARN_TIMESTAMPS)
         await DatabaseService.hydrate_accepted_members_cache(ACCEPTED_MEMBERS_CACHE)
         await DatabaseService.hydrate_profile_exemptions(PROFILE_EXEMPTIONS_CACHE)
@@ -11207,6 +11342,10 @@ async def main() -> None:
         await MTPROTO_CLIENT.stop()
         optimizer_task.cancel()
         keepalive_task.cancel()
+        for t in list(_PENDING_CAPTCHA_TASKS.values()):
+            if not t.done():
+                t.cancel()
+        _PENDING_CAPTCHA_TASKS.clear()
         if health_runner:
             await health_runner.cleanup()
         await MongoDBManager.disconnect()

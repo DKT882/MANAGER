@@ -91,6 +91,14 @@ def _reset_bot_state(chat_ids=()):
     bot.EXEMPT_SEARCH_FILTERS.clear()
     bot._PROCESSED_PROFILE_MSG_IDS.clear()
     bot._HYDRATED_EXEMPTION_CHATS.clear()
+    bot._HYDRATED_SETTINGS_CHATS.clear()
+    bot._LAST_DM_SENT_TS.clear()
+    bot._LAST_GROUP_WELCOME_TS.clear()
+    bot._LAST_GROUP_GOODBYE_TS.clear()
+    for t in list(bot._PENDING_CAPTCHA_TASKS.values()):
+        if not t.done():
+            t.cancel()
+    bot._PENDING_CAPTCHA_TASKS.clear()
     bot.PROFILE_INSPECTOR.clear_cache()
 
 
@@ -282,33 +290,15 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         bot.CHAT_SETTINGS[self.chat_a]["check_bio_links"] = True
         bot.CHAT_SETTINGS[self.chat_a]["check_connected_channel"] = True
         bot.CHAT_SETTINGS[self.chat_b]["check_bio_links"] = True
+        bot.CHAT_SETTINGS[self.chat_b]["check_connected_channel"] = True
 
-        # /freebio in Group A exempts only bio links in Group A
-        cmd_freebio = SimpleNamespace(command="freebio", args="@targetuser")
-        msg_freebio = _make_group_message(self.chat_a, owner, text="/freebio @targetuser", message_id=40, reply_user=target)
-        await bot.handle_profile_exemption_commands(msg_freebio, cmd_freebio, self.fake_bot)
-        self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
-        self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
-        self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_b, {}))
-
-        # Target violates BOTH in Group A -> only Connected Channel triggers, Bio does not
-        bot.CHAT_SETTINGS[self.chat_a]["check_connected_channel"] = False
-        with patch.object(
-            bot.PROFILE_INSPECTOR,
-            "get_profile",
-            new=AsyncMock(return_value=ProfileSnapshot(
-                user_id=3001, bio_available=True, bio_text="t.me/spam", channel_available=True, personal_channel_id=1234
-            )),
-        ):
-            res_a = await bot.verify_member_profile_on_message(_make_group_message(self.chat_a, target, message_id=41), self.fake_bot)
-            self.assertFalse(res_a)
-            # In Group B (no exemption), Bio check still triggers!
-            res_b = await bot.verify_member_profile_on_message(_make_group_message(self.chat_b, target, message_id=42), self.fake_bot)
-            self.assertTrue(res_b)
-
-        # /free (reply) sets exempt_media=True so user can send stickers/images/media even when blocked
+        # /free (reply) sets exempt_media=True so user can send stickers/images/media even when blocked,
+        # EXCEPT links (including caption text_link entities) and Group B remains isolated!
         bot.CHAT_SETTINGS[self.chat_a]["block_sticker"] = True
         bot.CHAT_SETTINGS[self.chat_a]["block_photo"] = True
+        bot.CHAT_SETTINGS[self.chat_a]["block_links"] = True
+        bot.CHAT_SETTINGS[self.chat_b]["block_sticker"] = True
+
         msg_stk_blocked = _make_group_message(self.chat_a, target, text="", message_id=420)
         msg_stk_blocked.sticker = SimpleNamespace(file_unique_id="stk1")
         with patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=True, bio_text="Clean", channel_available=False))):
@@ -321,11 +311,29 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
             self.fake_bot,
         )
         self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_media"])
+        self.assertFalse(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
+        self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_b, {}))
+
         msg_stk_free = _make_group_message(self.chat_a, target, text="", message_id=430)
         msg_stk_free.sticker = SimpleNamespace(file_unique_id="stk2")
         with patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=True, bio_text="Clean", channel_available=False))):
             await bot.message_media_and_link_interceptor(msg_stk_free, self.fake_bot)
         msg_stk_free.delete.assert_not_awaited()
+
+        # Group B still blocks stickers from the same user (strict group isolation)
+        msg_stk_b = _make_group_message(self.chat_b, target, text="", message_id=431)
+        msg_stk_b.sticker = SimpleNamespace(file_unique_id="stk3")
+        with patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=True, bio_text="Clean", channel_available=False))):
+            await bot.message_media_and_link_interceptor(msg_stk_b, self.fake_bot)
+        msg_stk_b.delete.assert_awaited_once()
+
+        # /free MUST NOT exempt link sending (even a hyperlink inside a media caption!)
+        msg_photo_link = _make_group_message(self.chat_a, target, text="", message_id=432)
+        msg_photo_link.photo = [SimpleNamespace(file_unique_id="p1")]
+        msg_photo_link.caption = "Check this out"
+        msg_photo_link.caption_entities = [SimpleNamespace(type="text_link", url="https://promo.io")]
+        await bot.message_media_and_link_interceptor(msg_photo_link, self.fake_bot)
+        msg_photo_link.delete.assert_awaited_once()
 
         # Unrelated moderation (e.g. banned word) is NOT bypassed even when freed
         bot.CHAT_SETTINGS[self.chat_a]["banned_words_enabled"] = True
@@ -345,8 +353,6 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_bio_links"])
         self.assertTrue(bot.PROFILE_EXEMPTIONS_CACHE[self.chat_a][3001]["exempt_connected_channel"])
 
-        bot.CHAT_SETTINGS[self.chat_a]["check_bio_links"] = True
-        bot.CHAT_SETTINGS[self.chat_a]["check_connected_channel"] = True
         with patch.object(
             bot.PROFILE_INSPECTOR,
             "get_profile",
@@ -355,6 +361,8 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
             )),
         ):
             self.assertFalse(await bot.verify_member_profile_on_message(_make_group_message(self.chat_a, target, message_id=461), self.fake_bot))
+            # In Group B (no exemption), bio link / connected channel STILL triggers!
+            self.assertTrue(await bot.verify_member_profile_on_message(_make_group_message(self.chat_b, target, message_id=462), self.fake_bot))
 
         # /unfree @targetuser bio removes bio & channel exemptions while keeping exempt_media
         await bot.handle_profile_exemption_commands(
@@ -373,6 +381,112 @@ class TestProfileChecksAndPunishments(unittest.IsolatedAsyncioTestCase):
             self.fake_bot,
         )
         self.assertNotIn(3001, bot.PROFILE_EXEMPTIONS_CACHE.get(self.chat_a, {}))
+
+    async def test_big_group_welcome_goodbye_captcha_isolation_and_channel_block(self):
+        from aiogram.exceptions import TelegramBadRequest
+
+        new_user = _make_user(7100, "BigGroupJoiner", username="bigjoiner")
+        bot.CHAT_TITLES[self.chat_a] = "Big Supergroup A"
+        bot.CHAT_TITLES[self.chat_b] = "Group B"
+        sa = bot.CHAT_SETTINGS[self.chat_a]
+        sb = bot.CHAT_SETTINGS[self.chat_b]
+        sa["welcome_enabled"] = True
+        sa["welcome_msg"] = "Welcome {mention} ({username}) to <b>{chat_title}</b> <broken"
+        sa["welcome_pm_enabled"] = True
+        sa["goodbye_enabled"] = True
+        sa["captcha_mode"] = "button"
+        sa["captcha_timeout"] = 60
+        sa["block_channels"] = True
+
+        # Group B has welcome OFF and block_channels OFF -> strict isolation
+        sb["welcome_enabled"] = False
+        sb["block_channels"] = False
+
+        # Simulate HTML parse error on first send_message call, succeeding on plain-text fallback
+        async def _send_side_effect(**kwargs):
+            if kwargs.get("parse_mode") is not None and "<broken" in kwargs.get("text", ""):
+                raise TelegramBadRequest(method=MagicMock(), message="can't parse entities")
+            return SimpleNamespace(message_id=880)
+
+        self.fake_bot.send_message = AsyncMock(side_effect=_send_side_effect)
+
+        # 1. Big group join via chat_member ONLY (no new_chat_members message!)
+        join_evt = SimpleNamespace(
+            chat=SimpleNamespace(id=self.chat_a, type=ChatType.SUPERGROUP, title="Big Supergroup A"),
+            old_chat_member=SimpleNamespace(status=ChatMemberStatus.LEFT),
+            new_chat_member=SimpleNamespace(status=ChatMemberStatus.MEMBER, user=new_user),
+        )
+        await bot.handle_chat_member_updated(join_evt, self.fake_bot)
+
+        sent_texts = [call.kwargs["text"] for call in self.fake_bot.send_message.await_args_list]
+        self.assertTrue(any("Big Supergroup A" in t and "@bigjoiner" in t for t in sent_texts))
+        self.assertTrue(any("Verification Required" in t for t in sent_texts))
+        self.fake_bot.restrict_chat_member.assert_awaited_once()
+        self.assertIn((self.chat_a, 7100), bot._PENDING_CAPTCHA_TASKS)
+
+        # 2. If new_chat_members ALSO arrives for the same join in Group A, it is deduplicated (no duplicate welcome!)
+        before_cnt = self.fake_bot.send_message.await_count
+        svc_msg = _make_group_message(self.chat_a, new_user, message_id=950)
+        svc_msg.new_chat_members = [new_user]
+        svc_msg.left_chat_member = None
+        await bot.handle_service_messages(svc_msg, self.fake_bot)
+        self.assertEqual(self.fake_bot.send_message.await_count, before_cnt)
+
+        # 3. Unmuting an existing RESTRICTED member (is_member=True -> MEMBER) must NOT trigger welcome!
+        unmute_evt = SimpleNamespace(
+            chat=SimpleNamespace(id=self.chat_b, type=ChatType.SUPERGROUP, title="Group B"),
+            old_chat_member=SimpleNamespace(status=ChatMemberStatus.RESTRICTED, is_member=True),
+            new_chat_member=SimpleNamespace(status=ChatMemberStatus.MEMBER, user=new_user),
+        )
+        sb["welcome_enabled"] = True
+        sb["welcome_pm_enabled"] = True
+        await bot.handle_chat_member_updated(unmute_evt, self.fake_bot)
+        self.assertEqual(self.fake_bot.send_message.await_count, before_cnt)
+
+        # 4. Real join in Group B sends Group B's welcome independently
+        join_evt_b = SimpleNamespace(
+            chat=SimpleNamespace(id=self.chat_b, type=ChatType.SUPERGROUP, title="Group B"),
+            old_chat_member=SimpleNamespace(status=ChatMemberStatus.LEFT),
+            new_chat_member=SimpleNamespace(status=ChatMemberStatus.MEMBER, user=new_user),
+        )
+        await bot.handle_chat_member_updated(join_evt_b, self.fake_bot)
+        self.assertGreater(self.fake_bot.send_message.await_count, before_cnt)
+
+        # 5. Big group leave via chat_member triggers Goodbye and cancels pending captcha task
+        before_leave = self.fake_bot.send_message.await_count
+        leave_evt = SimpleNamespace(
+            chat=SimpleNamespace(id=self.chat_a, type=ChatType.SUPERGROUP, title="Big Supergroup A"),
+            old_chat_member=SimpleNamespace(status=ChatMemberStatus.MEMBER),
+            new_chat_member=SimpleNamespace(status=ChatMemberStatus.LEFT, user=new_user),
+        )
+        await bot.handle_chat_member_updated(leave_evt, self.fake_bot)
+        self.assertGreater(self.fake_bot.send_message.await_count, before_leave)
+        self.assertNotIn((self.chat_a, 7100), bot._PENDING_CAPTCHA_TASKS)
+
+        # 6. External Channel sender (@Channel_Bot is_bot=True) blocked in Group A, allowed in Group B & auto-forward
+        chan_bot_user = _make_user(136817688, "Channel", is_bot=True)
+        ch_msg_a = _make_group_message(self.chat_a, chan_bot_user, text="channel ad", message_id=960, sender_chat_id=-100999888)
+        ch_msg_a.is_automatic_forward = False
+        await bot.message_media_and_link_interceptor(ch_msg_a, self.fake_bot)
+        ch_msg_a.delete.assert_awaited_once()
+
+        ch_msg_autofwd = _make_group_message(self.chat_a, chan_bot_user, text="linked channel post", message_id=961, sender_chat_id=-100999888)
+        ch_msg_autofwd.is_automatic_forward = True
+        await bot.message_media_and_link_interceptor(ch_msg_autofwd, self.fake_bot)
+        ch_msg_autofwd.delete.assert_not_awaited()
+
+        ch_msg_b = _make_group_message(self.chat_b, chan_bot_user, text="channel post", message_id=962, sender_chat_id=-100999888)
+        ch_msg_b.is_automatic_forward = False
+        await bot.message_media_and_link_interceptor(ch_msg_b, self.fake_bot)
+        ch_msg_b.delete.assert_not_awaited()
+
+        # 7. DM group switcher clears stale PENDING_CUSTOM_INPUT from previous group
+        owner = _make_user(10, "Owner")
+        self.fake_bot.get_chat_member = AsyncMock(return_value=ChatMemberOwner(user=owner, is_anonymous=False))
+        bot.PENDING_CUSTOM_INPUT[10] = (self.chat_a, "welcome")
+        q_switch = _make_callback(self.chat_b, 10, f"dmgroup:{self.chat_b}")
+        await bot.handle_dm_select_group(q_switch, self.fake_bot)
+        self.assertNotIn(10, bot.PENDING_CUSTOM_INPUT)
 
     async def test_links_forwarded_setting_and_restricted_senders(self):
         owner = _make_user(10, "Owner")
