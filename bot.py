@@ -98,7 +98,7 @@ from profile_checks import (
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BotCommand,
@@ -1389,6 +1389,26 @@ _LAST_DM_SENT_TS: Dict[Tuple[int, int], float] = {}
 _LAST_GROUP_WELCOME_TS: Dict[Tuple[int, int], float] = {}
 _LAST_GROUP_GOODBYE_TS: Dict[Tuple[int, int], float] = {}
 _PENDING_CAPTCHA_TASKS: Dict[Tuple[int, int], asyncio.Task] = {}
+_APPROVAL_WARN_LAST_TS: Dict[int, float] = {}
+
+
+async def _check_bot_invite_permission(bot: Bot, chat_id: int) -> Optional[bool]:
+    """Checks whether this bot has Telegram's 'can_invite_users' admin right to approve join requests."""
+    try:
+        bot_id = getattr(bot, "id", None) or BOT_IDENTITY.get("id")
+        if not bot_id:
+            me = await bot.get_me()
+            bot_id = getattr(me, "id", None)
+        if not bot_id:
+            return None
+        cm = await bot.get_chat_member(chat_id=chat_id, user_id=bot_id)
+        if isinstance(cm, ChatMemberOwner):
+            return True
+        if isinstance(cm, ChatMemberAdministrator):
+            return bool(getattr(cm, "can_invite_users", False))
+        return False
+    except Exception:
+        return None
 
 
 def _render_welcome_goodbye_text(template: str, user: types.User, chat_title: str) -> str:
@@ -1845,10 +1865,30 @@ async def handle_chat_join_request(request: ChatJoinRequest, bot: Bot) -> None:
     # Telegram allows messaging applicants who never started the bot ONLY while the request is open.
     await dispatch_private_welcome_dm(bot, chat_id, user, chat_title, settings)
 
-    # 4. Process Auto-Approval if enabled
+    # 4. Process Auto-Approval if enabled (with FloodWait retry & permission diagnostics)
     if settings.get("approval_auto"):
-        try:
-            await bot.approve_chat_join_request(chat_id=chat_id, user_id=user.id)
+        approved = False
+        last_err: Optional[Exception] = None
+        for _attempt in range(3):
+            try:
+                await bot.approve_chat_join_request(chat_id=chat_id, user_id=user.id)
+                approved = True
+                break
+            except TelegramRetryAfter as r_err:
+                last_err = r_err
+                await asyncio.sleep(min(float(getattr(r_err, "retry_after", 2) or 2) + 0.5, 30.0))
+            except TelegramBadRequest as b_err:
+                low_txt = str(b_err).lower()
+                if "already_participant" in low_txt or "hide_requester_missing" in low_txt:
+                    approved = True
+                    break
+                last_err = b_err
+                break
+            except Exception as e:
+                last_err = e
+                break
+
+        if approved:
             METRICS["violations_handled"] += 1
             print(f"[APPROVAL] Auto-approved join request for user {user.id} (@{user.username}) in chat {chat_id}", flush=True)
 
@@ -1869,8 +1909,27 @@ async def handle_chat_join_request(request: ChatJoinRequest, bot: Bot) -> None:
                     )
                 except Exception:
                     pass
-        except Exception as e:
-            print(f"[APPROVAL ERROR] Failed to auto-approve user {user.id} in chat {chat_id}: {e}", flush=True)
+        else:
+            print(f"[APPROVAL ERROR] Failed to auto-approve user {user.id} in chat {chat_id}: {last_err}", flush=True)
+            err_low = str(last_err or "").lower()
+            if any(tok in err_low for tok in ("admin", "right", "forbidden", "invite")):
+                now_m = time.monotonic()
+                if now_m - _APPROVAL_WARN_LAST_TS.get(chat_id, 0.0) > 300.0:
+                    _APPROVAL_WARN_LAST_TS[chat_id] = now_m
+                    warn_txt = (
+                        "⚠️ <b>Auto-Approve Join Request Failed</b>\n"
+                        "Please make sure the bot is an <b>Administrator</b> with the <b>Invite Users</b> permission enabled in this group."
+                    )
+                    log_chan = settings.get("log_channel") or settings.get("log_channel_id")
+                    if log_chan:
+                        try:
+                            await bot.send_message(chat_id=log_chan, text=warn_txt, parse_mode=ParseMode.HTML)
+                        except Exception:
+                            pass
+                    try:
+                        await bot.send_message(chat_id=chat_id, text=warn_txt, parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
 
 
 @router.my_chat_member()
@@ -1881,7 +1940,7 @@ async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot) -> Non
     chat_id = event.chat.id
     title = event.chat.title or CHAT_TITLES.get(chat_id) or "Group"
     CHAT_TITLES[chat_id] = title
-    settings = CHAT_SETTINGS[chat_id]
+    settings = await ensure_chat_settings_loaded(chat_id)
     DatabaseService.save_settings_background(chat_id, title, settings)
 
 
@@ -4198,16 +4257,22 @@ def generate_guardian_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeybo
     ])
 
 
-def format_approval_text(chat_title: str, s: Dict[str, Any]) -> str:
+def format_approval_text(chat_title: str, s: Dict[str, Any], bot_invite_ok: Optional[bool] = None) -> str:
     st = "🟢 Auto-Approve" if s.get("approval_auto") else "🔴 Manual Admin Review"
     pm_st = "🟢 Enabled" if s.get("welcome_pm_enabled") else "🔴 Disabled"
     pm_msg = s.get("welcome_pm_msg", "👋 Hello {name}!\nYour request to join <b>{chat_title}</b> has been approved! Welcome to the group! 🎉")
+    perm_line = ""
+    if bot_invite_ok is True:
+        perm_line = "\n• <b>Bot Invite Permission:</b> 🟢 Ready (<code>Invite Users</code> active)"
+    elif bot_invite_ok is False:
+        perm_line = "\n• <b>Bot Invite Permission:</b> ⚠️ <b>Missing!</b> Grant <code>Invite Users</code> admin right to this bot in the group."
     return (
-        "<b>Manager</b>\n"
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
         "📭 <b>Join Request Approval Mode</b>\n"
         "Manage how incoming join requests are handled and greeted.\n\n"
         f"• <b>Approval Mode:</b> <code>{st}</code>\n"
-        f"• <b>Private DM Welcome:</b> <code>{pm_st}</code>\n\n"
+        f"• <b>Private DM Welcome:</b> <code>{pm_st}</code>"
+        f"{perm_line}\n\n"
         f"<b>Private DM Template:</b>\n<code>{html.escape(pm_msg)}</code>\n\n"
         "<i>Placeholders: {mention}, {name}, {chat_title}, {id}</i>"
     )
@@ -6249,6 +6314,9 @@ async def render_submenu_with_bot(
     Async submenu renderer for screens that benefit from live Telegram API metadata
     (e.g. fetching live group admins in Per-Admin Permissions).
     """
+    if subname == "approval":
+        invite_ok = await _check_bot_invite_permission(bot, chat_id)
+        return format_approval_text(chat_title, s, bot_invite_ok=invite_ok), generate_approval_keyboard(chat_id, is_dm=is_dm)
     if subname == "promotepowers":
         return format_promotepowers_text(chat_title, s), generate_promotepowers_keyboard(
             chat_id, is_dm=is_dm, can_full_setup=can_full_setup
@@ -6933,12 +7001,21 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     # 5. Generic Boolean Toggle
     if action == "toggle":
         s[key] = not s.get(key, DEFAULT_CHAT_CONFIG.get(key, False))
+        _HYDRATED_SETTINGS_CHATS.add(chat_id)
         DatabaseService.save_settings_background(chat_id, chat_title, s)
-        text, kb = render_submenu(subname, chat_title, s, chat_id, is_dm)
+        text, kb = await render_submenu_with_bot(bot, subname, chat_title, s, chat_id, is_dm, can_full_setup=can_full_setup)
         try:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
             pass
+        if key == "approval_auto" and s[key]:
+            invite_ok = await _check_bot_invite_permission(bot, chat_id)
+            if invite_ok is False:
+                await query.answer(
+                    "⚠️ Auto-Approve is ON, but this bot needs 'Invite Users' admin permission in the group to accept join requests!",
+                    show_alert=True,
+                )
+                return
         status_str = "ENABLED" if s[key] else "DISABLED"
         await query.answer(f"{key}: {status_str}")
         return
@@ -11286,9 +11363,9 @@ async def main() -> None:
     # Include routers
     dp.include_router(router)
 
-    # Delete existing webhook to guarantee clean fast long-polling
+    # Delete existing webhook without dropping pending join requests/updates arriving during restarts
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
+        await bot.delete_webhook(drop_pending_updates=False)
     except Exception as e:
         print(f"[BOT WARNING] delete_webhook notice: {e}", flush=True)
 

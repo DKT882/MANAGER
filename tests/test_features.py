@@ -335,6 +335,85 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
         approve_idx = call_order.index("approve_chat_join_request")
         self.assertLess(dm_idx, approve_idx, "Private DM MUST be dispatched BEFORE approving join request!")
 
+    def test_auto_approve_join_request_retries_and_permission_alert(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiogram.enums import ChatType
+        from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+        from aiogram.types import ChatMemberAdministrator, ChatMemberOwner, User
+
+        async def _run():
+            chat_id = -100777888
+            bot._HYDRATED_SETTINGS_CHATS.add(chat_id)
+            bot._APPROVAL_WARN_LAST_TS.pop(chat_id, None)
+            bot.CHAT_SETTINGS[chat_id] = bot.DEFAULT_CHAT_CONFIG.copy()
+            bot.CHAT_SETTINGS[chat_id]["approval_auto"] = False
+
+            owner = User(id=10, is_bot=False, first_name="Owner")
+            bot_user = User(id=999, is_bot=True, first_name="Manager", username="ManagerBot")
+
+            mock_bot = MagicMock()
+            mock_bot.id = 999
+            mock_bot.get_me = AsyncMock(return_value=bot_user)
+            mock_bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=1))
+
+            # Bot is admin WITHOUT can_invite_users -> toggle ON warns admin in alert!
+            bot_admin_no_invite = MagicMock(spec=ChatMemberAdministrator, user=bot_user, can_invite_users=False)
+            mock_bot.get_chat_member = AsyncMock(
+                side_effect=lambda chat_id, user_id: (
+                    ChatMemberOwner(user=owner, is_anonymous=False) if user_id == 10 else bot_admin_no_invite
+                )
+            )
+
+            q = MagicMock()
+            q.data = f"dm:toggle:approval_auto:{chat_id}:approval"
+            q.from_user = owner
+            q.answer = AsyncMock()
+            q.message = MagicMock()
+            q.message.chat = SimpleNamespace(id=10, type=ChatType.PRIVATE)
+            q.message.sender_chat = None
+            q.message.message_id = 50
+            q.message.edit_text = AsyncMock()
+
+            await bot.handle_settings_callback(q, mock_bot)
+            self.assertTrue(bot.CHAT_SETTINGS[chat_id]["approval_auto"])
+            q.answer.assert_awaited()
+            self.assertTrue(q.answer.await_args.kwargs.get("show_alert"))
+            self.assertIn("Invite Users", q.answer.await_args.args[0])
+
+            # RetryAfter on first attempt -> retries and approves join request
+            attempts = [0]
+
+            async def flaky_approve(chat_id, user_id):
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    raise TelegramRetryAfter(method=MagicMock(), message="Flood", retry_after=0)
+                return True
+
+            mock_bot.approve_chat_join_request = AsyncMock(side_effect=flaky_approve)
+            applicant = User(id=445566, is_bot=False, first_name="Applicant", username="appuser")
+            req = MagicMock()
+            req.chat = SimpleNamespace(id=chat_id, title="Auto Accept Group")
+            req.from_user = applicant
+            req.bio = None
+
+            with patch("asyncio.sleep", new=AsyncMock()):
+                await bot.handle_chat_join_request(req, mock_bot)
+            self.assertEqual(attempts[0], 2)
+
+            # Permission error -> logs and notifies group once
+            mock_bot.approve_chat_join_request = AsyncMock(
+                side_effect=TelegramBadRequest(method=MagicMock(), message="Bad Request: CHAT_ADMIN_REQUIRED")
+            )
+            mock_bot.send_message.reset_mock()
+            await bot.handle_chat_join_request(req, mock_bot)
+            self.assertTrue(
+                any("Invite Users" in c.kwargs.get("text", "") for c in mock_bot.send_message.await_args_list)
+            )
+
+        asyncio.run(_run())
+
     def test_msglength_model_and_defaults(self):
         self.assertIn("max_message_length", bot.DEFAULT_CHAT_CONFIG)
         self.assertIn("msg_length_action", bot.DEFAULT_CHAT_CONFIG)
