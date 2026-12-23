@@ -11392,8 +11392,26 @@ def json_serial(obj: Any) -> str:
     return str(obj)
 
 
+DASHBOARD_AUTH_MANAGER: Optional[Any] = None
+
+
+def _require_dashboard_owner_api(request: web.Request) -> Optional[web.Response]:
+    """Protects /api/members and /api/broadcast with the same Dashboard Owner bearer auth."""
+    if DASHBOARD_AUTH_MANAGER is None:
+        return None
+    hdr = request.headers.get("Authorization", "")
+    tok = hdr[7:].strip() if hdr.lower().startswith("bearer ") else (request.headers.get("X-Dashboard-Token") or "").strip()
+    sess = DASHBOARD_AUTH_MANAGER.verify_token(tok) if tok else None
+    if not sess or sess.get("role") != "owner":
+        return web.json_response({"status": "error", "message": "Authentication required."}, status=401, headers=CORS_HEADERS)
+    return None
+
+
 async def api_get_members_handler(request: web.Request) -> web.Response:
     """REST JSON endpoint returning list of all globally accepted members with pagination."""
+    auth_err = _require_dashboard_owner_api(request)
+    if auth_err is not None:
+        return auth_err
     try:
         chat_id_param = request.query.get("chat_id")
         limit_param = request.query.get("limit")
@@ -11450,6 +11468,9 @@ async def api_options_handler(request: web.Request) -> web.Response:
 async def api_post_broadcast_handler(request: web.Request) -> web.Response:
     """REST JSON endpoint receiving broadcast dispatch requests from web frontend."""
     global GLOBAL_BOT
+    auth_err = _require_dashboard_owner_api(request)
+    if auth_err is not None:
+        return auth_err
     if not GLOBAL_BOT:
         return web.json_response({"status": "error", "message": "Bot is not connected yet."}, status=503, headers=CORS_HEADERS)
 
@@ -11562,6 +11583,7 @@ async def start_render_health_server() -> Optional[web.AppRunner]:
     app.router.add_options("/api/members", api_options_handler)
     app.router.add_options("/api/broadcast", api_options_handler)
 
+    global DASHBOARD_AUTH_MANAGER
     auth_mgr = register_scheduler_routes(
         app=app,
         engine=MESSAGE_SCHEDULER,
@@ -11571,6 +11593,7 @@ async def start_render_health_server() -> Optional[web.AppRunner]:
         cors_headers=CORS_HEADERS,
         bandwidth_cb=lambda n: BANDWIDTH_MONITOR.add_outbound_bytes(n),
     )
+    DASHBOARD_AUTH_MANAGER = auth_mgr
     if not auth_mgr.is_secret_configured():
         print("[SCHEDULER AUTH] DASHBOARD_ADMIN_SECRET not set; dashboard scheduler login disabled until configured.", flush=True)
 

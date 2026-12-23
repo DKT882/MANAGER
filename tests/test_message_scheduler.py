@@ -595,6 +595,29 @@ class TestSchedulerRestApiSecurityAndSync(AioHTTPTestCase):
                 if saved_sec is not None:
                     os.environ["DASHBOARD_ADMIN_SECRET"] = saved_sec
 
+    async def test_full_dashboard_auth_gate_and_members_broadcast_protection(self):
+        bot._CACHED_DASHBOARD_HTML = None
+        html = bot.render_members_dashboard_html()
+        self.assertLess(html.index('id="sched-auth-box"'), html.index('id="dashboard-main-wrap"'))
+        self.assertIn('class="hidden"', html[html.index('id="dashboard-main-wrap"'):html.index('id="dashboard-main-wrap"') + 60])
+
+        saved_mgr = bot.DASHBOARD_AUTH_MANAGER
+        os.environ["DASHBOARD_ADMIN_SECRET"] = "test-super-secret-123"
+        bot.DASHBOARD_AUTH_MANAGER = self.auth_mgr
+        try:
+            req_unauth = SimpleNamespace(headers={})
+            res_mem_unauth = await bot.api_get_members_handler(req_unauth)
+            self.assertEqual(res_mem_unauth.status, 401)
+            res_bc_unauth = await bot.api_post_broadcast_handler(req_unauth)
+            self.assertEqual(res_bc_unauth.status, 401)
+
+            owner_tok = self.auth_mgr.issue_token("owner", uid=0)
+            req_auth = SimpleNamespace(headers={"Authorization": f"Bearer {owner_tok}"}, query={})
+            res_mem_ok = await bot.api_get_members_handler(req_auth)
+            self.assertEqual(res_mem_ok.status, 200)
+        finally:
+            bot.DASHBOARD_AUTH_MANAGER = saved_mgr
+
 
 class TestSchedulerAuditSecurityAndReliability(unittest.IsolatedAsyncioTestCase):
     def test_ssrf_and_url_security(self):

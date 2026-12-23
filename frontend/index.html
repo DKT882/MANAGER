@@ -127,9 +127,26 @@
       <div class="stat-badge">🏷️ Groups: <span id="stat-groups" class="stat-val">0</span></div>
       <div class="stat-badge">⚡ Status: <span id="stat-status" class="stat-val" style="color:var(--success)">CONNECTING</span></div>
       <button class="stat-badge" onclick="promptSetBackendUrl()" style="cursor:pointer;background:#242f3d;color:#fff;" title="Configure Backend API Server (for Vercel deployment)">⚙️ API Config</button>
+      <button id="global-signout-btn" class="stat-badge hidden" onclick="logoutScheduler()" style="cursor:pointer;background:#2b1f26;color:#ff8b88;border-color:rgba(244,67,54,0.4);">🚪 Sign Out</button>
     </div>
   </header>
 
+  <!-- GLOBAL DASHBOARD AUTH GATE -->
+  <div id="sched-auth-box" class="card" style="max-width:460px;margin:40px auto;">
+    <div class="card-header"><span>🔐 Dashboard Owner Authentication</span></div>
+    <div class="card-body">
+      <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">
+        Dashboard access (Members, Broadcast, and Message Scheduler) requires authenticated owner credentials (<code>DASHBOARD_ADMIN_SECRET</code>).
+      </p>
+      <div class="form-group">
+        <label>Dashboard Password / Secret</label>
+        <input type="password" id="sched-login-pass" placeholder="Enter DASHBOARD_ADMIN_SECRET..." onkeydown="if(event.key==='Enter')loginScheduler()">
+      </div>
+      <button class="btn btn-primary" style="width:100%" onclick="loginScheduler()">🔓 Sign In to Dashboard</button>
+    </div>
+  </div>
+
+  <div id="dashboard-main-wrap" class="hidden">
   <div class="nav-tabs">
     <button class="nav-tab active" id="tab-members" onclick="switchMainTab('members')">👥 Members &amp; Broadcast</button>
     <button class="nav-tab" id="tab-scheduler" onclick="switchMainTab('scheduler')">📅 Message Scheduler</button>
@@ -211,23 +228,8 @@
 
   <!-- VIEW 2: ADVANCED MESSAGE SCHEDULER -->
   <div id="view-scheduler" class="hidden">
-    <!-- Auth Gate -->
-    <div id="sched-auth-box" class="card" style="max-width:460px;margin:30px auto;">
-      <div class="card-header"><span>🔐 Dashboard Owner Authentication</span></div>
-      <div class="card-body">
-        <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">
-          Global and Group Message Scheduler controls require authenticated dashboard credentials (<code>DASHBOARD_ADMIN_SECRET</code>).
-        </p>
-        <div class="form-group">
-          <label>Dashboard Password / Secret</label>
-          <input type="password" id="sched-login-pass" placeholder="Enter DASHBOARD_ADMIN_SECRET..." onkeydown="if(event.key==='Enter')loginScheduler()">
-        </div>
-        <button class="btn btn-primary" style="width:100%" onclick="loginScheduler()">🔓 Sign In to Scheduler</button>
-      </div>
-    </div>
-
     <!-- Authenticated Scheduler Console -->
-    <div id="sched-main-box" class="hidden">
+    <div id="sched-main-box">
       <div class="toolbar">
         <div class="sub-tabs" style="margin-bottom:0;">
           <button class="sub-tab active" id="subtab-global" onclick="switchSchedSubTab('global')">🌐 Global Schedules</button>
@@ -466,6 +468,7 @@
       </div>
     </div>
   </div>
+  </div>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -496,7 +499,7 @@ function promptSetBackendUrl() {
   const val = prompt('Enter your Render Bot Backend URL (e.g. https://manager-f6vd.onrender.com):', current);
   if (val !== null) {
     localStorage.setItem('bot_backend_url', val.trim());
-    fetchMembers();
+    checkSchedulerAuth();
   }
 }
 
@@ -513,7 +516,7 @@ async function apiFetch(path, opts = {}) {
   if (schedToken) headers['Authorization'] = 'Bearer ' + schedToken;
   const res = await fetch(getApiBaseUrl() + path, { ...opts, headers });
   const data = await res.json().catch(() => ({ status: 'error', message: `HTTP ${res.status}` }));
-  if (res.status === 401 && path.includes('/api/scheduler/')) {
+  if (res.status === 401 && path !== '/api/auth/login') {
     schedToken = '';
     localStorage.removeItem('mgr_sched_token');
     showAuthGate(true);
@@ -524,7 +527,14 @@ async function apiFetch(path, opts = {}) {
 
 function showAuthGate(show) {
   document.getElementById('sched-auth-box').classList.toggle('hidden', !show);
-  document.getElementById('sched-main-box').classList.toggle('hidden', show);
+  document.getElementById('dashboard-main-wrap').classList.toggle('hidden', show);
+  const signOutBtn = document.getElementById('global-signout-btn');
+  if (signOutBtn) signOutBtn.classList.toggle('hidden', show);
+  const statusEl = document.getElementById('stat-status');
+  if (show && statusEl) {
+    statusEl.textContent = 'LOCKED';
+    statusEl.style.color = 'var(--warning)';
+  }
 }
 
 async function checkSchedulerAuth() {
@@ -532,7 +542,10 @@ async function checkSchedulerAuth() {
   try {
     await apiFetch('/api/auth/me');
     showAuthGate(false);
-    refreshSchedulerAll();
+    await fetchMembers();
+    if (!document.getElementById('view-scheduler').classList.contains('hidden')) {
+      refreshSchedulerAll();
+    }
   } catch (e) {
     showAuthGate(true);
   }
@@ -552,6 +565,7 @@ async function loginScheduler() {
     localStorage.setItem('mgr_sched_token', schedToken);
     showAuthGate(false);
     showToast('Authenticated as Dashboard Owner.');
+    await fetchMembers();
     refreshSchedulerAll();
   } catch (e) {
     pwdEl.value = '';
@@ -565,6 +579,13 @@ async function logoutScheduler() {
   } catch (_) {}
   schedToken = '';
   localStorage.removeItem('mgr_sched_token');
+  allMembers = [];
+  filteredMembers = [];
+  selectedUserIds.clear();
+  document.getElementById('stat-total').textContent = '0';
+  document.getElementById('stat-groups').textContent = '0';
+  const tb = document.getElementById('members-table-body');
+  if (tb) tb.innerHTML = '<tr><td colspan="6" class="empty-msg">Sign in to view members registry.</td></tr>';
   showAuthGate(true);
 }
 
@@ -1075,12 +1096,10 @@ async function deleteScheduleById(sid) {
 
 // === EXISTING MEMBERS & BROADCAST LOGIC (PRESERVED) ===
 async function fetchMembers() {
+  if (!schedToken) { showAuthGate(true); return; }
   const statusEl = document.getElementById('stat-status');
   try {
-    const res = await fetch(getApiBaseUrl() + '/api/members');
-    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
-    const data = await res.json();
-    if (data.status === 'error') throw new Error(data.message || 'Backend returned error');
+    const data = await apiFetch('/api/members');
     allMembers = data.members || [];
     document.getElementById('stat-total').textContent = allMembers.length;
     statusEl.textContent = 'ONLINE';
@@ -1189,11 +1208,10 @@ async function submitBroadcast() {
   const pBox = document.getElementById('progress-box'), pStatus = document.getElementById('progress-status'), pFill = document.getElementById('progress-bar-fill'), btn = document.getElementById('send-btn');
   btn.disabled = true; pBox.style.display = 'block'; pStatus.textContent = 'Scheduling throttled broadcast...'; pFill.style.width = '25%';
   try {
-    const res = await fetch(getApiBaseUrl() + '/api/broadcast', {
+    const resp = await apiFetch('/api/broadcast', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ all: sendAll, user_ids: targetUids, message: msg })
     });
-    const resp = await res.json();
     if (resp.status === 'ok') {
       pFill.style.width = '100%'; pStatus.textContent = `Broadcast running in background for ${resp.recipient_count} members!`;
       showToast(`Broadcast queued successfully! (${resp.recipient_count} recipients)`);
@@ -1212,7 +1230,7 @@ function showToast(msg, isError = false) {
 function escapeHtml(str) {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-window.addEventListener('DOMContentLoaded', fetchMembers);
+window.addEventListener('DOMContentLoaded', checkSchedulerAuth);
 </script>
 </body>
 </html>
