@@ -480,6 +480,45 @@ class MessageSchedulerEngine:
         self._wakeup.set()
         return True
 
+    async def purge_group(self, chat_id: int) -> int:
+        """Deletes all local schedules and clears runtime state/locks for a removed/inactive group."""
+        cid = int(chat_id)
+        removed = 0
+        local_ids = [
+            sid for sid, sched in list(self._schedules.items())
+            if sched.get("scope") == "GROUP" and int(sched.get("chat_id") or 0) == cid
+        ]
+        for sid in local_ids:
+            if await self.delete_schedule(sid):
+                removed += 1
+
+        # Cancel any tasks & strip per-group states/locks/rate limiters (including Global states for cid)
+        for (sid, jcid), tasks in list(self._job_tasks.items()):
+            if jcid == cid:
+                for t in list(tasks):
+                    if not t.done():
+                        t.cancel()
+        for key in [k for k in self._states if k[1] == cid]:
+            self._states.pop(key, None)
+        for key in [k for k in self._exec_locks if k[1] == cid]:
+            self._exec_locks.pop(key, None)
+        for key in [k for k in self._running_jobs if k[1] == cid]:
+            self._running_jobs.discard(key)
+        self._latest_user_msg.pop(cid, None)
+        self._group_last_send_mono.pop(cid, None)
+        self._group_limiters.pop(cid, None)
+
+        # Remove cid from GLOBAL included/excluded lists in RAM cache
+        for sid in list(self._global_ids):
+            gs = self._schedules.get(sid)
+            if gs:
+                if cid in (gs.get("included_chat_ids") or []):
+                    gs["included_chat_ids"] = [x for x in gs["included_chat_ids"] if int(x) != cid]
+                if cid in (gs.get("excluded_chat_ids") or []):
+                    gs["excluded_chat_ids"] = [x for x in gs["excluded_chat_ids"] if int(x) != cid]
+        self._rebuild_indexes()
+        return removed
+
     def get_schedule(self, schedule_id: str) -> Optional[Dict[str, Any]]:
         s = self._schedules.get(schedule_id)
         return copy.deepcopy(s) if s else None

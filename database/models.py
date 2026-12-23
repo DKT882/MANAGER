@@ -202,6 +202,7 @@ class ChatSettingsModel(BaseModel):
     connected_channel_msg: str = Field(default="", description="Custom group message sent after Connected Channel violation delete")
     profile_msg_autodel: bool = Field(default=True, description="Auto-delete bot group message sent after profile violation deletion")
     profile_msg_autodel_seconds: int = Field(default=5, ge=1, le=86400, description="Seconds before auto-deleting bot profile violation message")
+    last_activity_at: Optional[float] = Field(default=None, description="UTC epoch timestamp of last message activity in this group")
 
     # Future-Proofing Extensibility Bags
     feature_flags: Dict[str, bool] = Field(
@@ -296,6 +297,7 @@ class ChatSettingsModel(BaseModel):
             "connected_channel_msg": str(getattr(self, "connected_channel_msg", "") or ""),
             "profile_msg_autodel": getattr(self, "profile_msg_autodel", True),
             "profile_msg_autodel_seconds": max(1, min(86400, int(getattr(self, "profile_msg_autodel_seconds", 5) or 5))),
+            "last_activity_at": float(self.last_activity_at) if self.last_activity_at is not None else datetime.now(timezone.utc).timestamp(),
         })
         return data
 
@@ -370,6 +372,10 @@ class ChatSettingsModel(BaseModel):
                         "updated_at": v.get("updated_at", 0),
                     }
 
+        raw_act = mem_dict.get("last_activity_at")
+        act_ts = float(raw_act) if isinstance(raw_act, (int, float)) and float(raw_act) > 0 else datetime.now(timezone.utc).timestamp()
+        meta_obj = DocumentMetadata(last_active_at=datetime.fromtimestamp(act_ts, tz=timezone.utc))
+
         custom_attrs = {k: v for k, v in mem_dict.items()}
         return cls(
             chat_id=chat_id,
@@ -415,6 +421,8 @@ class ChatSettingsModel(BaseModel):
             connected_channel_msg=str(mem_dict.get("connected_channel_msg", "") or ""),
             profile_msg_autodel=bool(mem_dict.get("profile_msg_autodel", True)),
             profile_msg_autodel_seconds=max(1, min(86400, int(mem_dict.get("profile_msg_autodel_seconds", 5) or 5))),
+            last_activity_at=act_ts,
+            metadata=meta_obj,
             custom_attributes=custom_attrs,
         )
 

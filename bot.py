@@ -393,6 +393,13 @@ USERNAME_CACHE: Dict[str, Tuple[int, str]] = {}
 # ACCEPTED_MEMBERS_CACHE: user_id -> dict containing global consolidated member metadata across all groups
 ACCEPTED_MEMBERS_CACHE: Dict[int, Dict[str, Any]] = {}
 
+# INACTIVE GROUP CLEANUP REGISTRY (default: auto-leave & purge after 5 days without messages)
+INACTIVE_GROUP_DAYS: int = max(1, int(os.getenv("INACTIVE_GROUP_DAYS", "5") or 5))
+INACTIVE_GROUP_MAX_IDLE_SECONDS: float = float(INACTIVE_GROUP_DAYS * 86400)
+LAST_GROUP_ACTIVITY_TS: Dict[int, float] = {}
+_LAST_ACTIVITY_DB_FLUSH_MONO: Dict[int, float] = {}
+_LAST_INACTIVE_SWEEP_MONO: float = 0.0
+
 # PENDING_BROADCAST: broadcast_token -> dict holding broadcast session configuration for confirmation
 PENDING_BROADCAST: Dict[str, Dict[str, Any]] = {}
 
@@ -951,6 +958,141 @@ async def check_can_manage_local_scheduler(
     return role in ("owner", "tg_admin")
 
 
+async def purge_group_everywhere(chat_id: int) -> None:
+    """
+    Completely wipes a group's configuration, warnings, schedules, caches,
+    dashboard membership entries, and MongoDB collections.
+    """
+    cid = int(chat_id)
+    title = CHAT_TITLES.get(cid)
+
+    try:
+        await MESSAGE_SCHEDULER.purge_group(cid)
+    except Exception:
+        pass
+    try:
+        await MENTION_MANAGER.cancel_operation(cid)
+        await MENTION_SCHEDULER.delete_schedule(cid)
+    except Exception:
+        pass
+
+    # Remove group from ACCEPTED_MEMBERS_CACHE (and prune members left with 0 groups)
+    for uid in list(ACCEPTED_MEMBERS_CACHE.keys()):
+        rec = ACCEPTED_MEMBERS_CACHE.get(uid)
+        if not rec:
+            continue
+        cur_cids = rec.get("chat_ids") or []
+        new_cids = [int(x) for x in cur_cids if int(x) != cid]
+        if len(new_cids) != len(cur_cids):
+            rec["chat_ids"] = new_cids
+            if title and isinstance(rec.get("chat_titles"), list):
+                rec["chat_titles"] = [t for t in rec["chat_titles"] if t != title]
+            if not new_cids:
+                ACCEPTED_MEMBERS_CACHE.pop(uid, None)
+
+    CHAT_SETTINGS.pop(cid, None)
+    CHAT_TITLES.pop(cid, None)
+    _HYDRATED_SETTINGS_CHATS.discard(cid)
+    _HYDRATED_EXEMPTION_CHATS.discard(cid)
+    LAST_GROUP_ACTIVITY_TS.pop(cid, None)
+    _LAST_ACTIVITY_DB_FLUSH_MONO.pop(cid, None)
+    WARN_CACHE.pop(cid, None)
+    WARN_TIMESTAMPS.pop(cid, None)
+    FLOOD_CACHE.pop(cid, None)
+    DUPLICATE_CACHE.pop(cid, None)
+    PROFILE_EXEMPTIONS_CACHE.pop(cid, None)
+    AUTHORIZED_ADMINS_CACHE.pop(cid, None)
+    for k in [k for k in ADMIN_CACHE if k[0] == cid]:
+        ADMIN_CACHE.pop(k, None)
+    for k in [k for k in _PENDING_CAPTCHA_TASKS if k[0] == cid]:
+        t = _PENDING_CAPTCHA_TASKS.pop(k, None)
+        if t and not t.done():
+            t.cancel()
+    for k in [k for k in SCHED_DRAFTS if k[1] == cid]:
+        SCHED_DRAFTS.pop(k, None)
+    for k in [k for k, v in list(PENDING_CUSTOM_INPUT.items()) if isinstance(v, tuple) and len(v) >= 1 and v[0] == cid]:
+        PENDING_CUSTOM_INPUT.pop(k, None)
+
+    if MongoDBManager.is_connected():
+        await DatabaseService.purge_group_data(cid, chat_title=title)
+
+
+def _record_group_activity(
+    chat_id: int,
+    chat_title: Optional[str] = None,
+    now_epoch: Optional[float] = None,
+) -> None:
+    """Tracks last real message activity timestamp per group cleanly with 30m throttled DB writes."""
+    cid = int(chat_id)
+    if cid >= 0:
+        return
+    ts = float(now_epoch if now_epoch is not None else time.time())
+    LAST_GROUP_ACTIVITY_TS[cid] = ts
+    if cid in CHAT_SETTINGS:
+        CHAT_SETTINGS[cid]["last_activity_at"] = ts
+    now_m = time.monotonic()
+    last_flush = _LAST_ACTIVITY_DB_FLUSH_MONO.get(cid, 0.0)
+    if (now_m - last_flush) >= 1800.0:
+        _LAST_ACTIVITY_DB_FLUSH_MONO[cid] = now_m
+        DatabaseService.touch_chat_activity_background(cid, chat_title or CHAT_TITLES.get(cid), ts)
+
+
+async def sweep_inactive_groups(
+    bot: Optional[Bot],
+    now_ts: Optional[float] = None,
+    max_idle_seconds: Optional[float] = None,
+) -> List[int]:
+    """
+    Finds any tracked group that has received no messages for >= INACTIVE_GROUP_DAYS (5 days),
+    leaves the Telegram group cleanly, and purges all DB, cache, scheduler, and dashboard records.
+    """
+    if bot is None:
+        return []
+    now = float(now_ts if now_ts is not None else time.time())
+    limit_sec = float(max_idle_seconds if max_idle_seconds is not None else INACTIVE_GROUP_MAX_IDLE_SECONDS)
+    if limit_sec <= 0:
+        return []
+
+    candidate_cids = {cid for cid in CHAT_SETTINGS.keys() if cid < 0}
+    candidate_cids.update(cid for cid in LAST_GROUP_ACTIVITY_TS.keys() if cid < 0)
+
+    left_cids: List[int] = []
+    for cid in sorted(candidate_cids):
+        last_ts = LAST_GROUP_ACTIVITY_TS.get(cid)
+        if last_ts is None and cid in CHAT_SETTINGS:
+            raw_act = CHAT_SETTINGS[cid].get("last_activity_at")
+            if isinstance(raw_act, (int, float)) and float(raw_act) > 0:
+                last_ts = float(raw_act)
+                LAST_GROUP_ACTIVITY_TS[cid] = last_ts
+        if last_ts is None:
+            _record_group_activity(cid, CHAT_TITLES.get(cid), now_epoch=now)
+            continue
+        if (now - float(last_ts)) < limit_sec:
+            continue
+
+        should_purge = False
+        try:
+            await bot.leave_chat(chat_id=cid)
+            should_purge = True
+            print(
+                f"[INACTIVE CLEANUP] Left inactive group {cid} ({CHAT_TITLES.get(cid, 'Group')}) "
+                f"after {round((now - float(last_ts)) / 86400.0, 2)}d without messages.",
+                flush=True,
+            )
+        except Exception as e:
+            low = str(e).lower()
+            if any(tok in low for tok in ("kicked", "not a member", "chat not found", "forbidden", "deactivated", "upgraded")):
+                should_purge = True
+            else:
+                print(f"[INACTIVE CLEANUP WARNING] Transient error leaving group {cid}: {e}", flush=True)
+
+        if should_purge:
+            await purge_group_everywhere(cid)
+            left_cids.append(cid)
+
+    return left_cids
+
+
 async def get_scheduler_groups_snapshot(bot: Optional[Bot]) -> List[Dict[str, Any]]:
     """Builds searchable metadata of connected groups for the scheduler dashboard."""
     known_cids = await _discover_known_group_ids()
@@ -1355,6 +1497,7 @@ class AntiFloodMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         chat_id = event.chat.id
+        _record_group_activity(chat_id, getattr(event.chat, "title", None))
         settings = CHAT_SETTINGS[chat_id]
 
         if not settings.get("flood_protection", True):
@@ -2010,13 +2153,19 @@ async def handle_chat_join_request(request: ChatJoinRequest, bot: Bot) -> None:
 
 @router.my_chat_member()
 async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot) -> None:
-    """Registers groups immediately when the bot joins or is promoted so DM menus list them right away."""
+    """Registers groups on join and purges all data immediately if the bot leaves or is removed."""
     if not event.chat or event.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
     chat_id = event.chat.id
+    raw_status = getattr(event.new_chat_member, "status", None)
+    new_status = str(getattr(raw_status, "value", raw_status) or "").lower()
+    if new_status in ("left", "kicked"):
+        await purge_group_everywhere(chat_id)
+        return
     title = event.chat.title or CHAT_TITLES.get(chat_id) or "Group"
     CHAT_TITLES[chat_id] = title
     settings = await ensure_chat_settings_loaded(chat_id)
+    _record_group_activity(chat_id, title)
     DatabaseService.save_settings_background(chat_id, title, settings)
     MESSAGE_SCHEDULER.on_new_group_connected(chat_id)
 
@@ -10867,6 +11016,15 @@ async def resource_optimizer_worker() -> None:
                 CHAT_TITLES.clear()
                 print(f"[CIRCUIT BREAKER] Hard memory guard active at {rss_mb}MB. Trimmed disposable caches to protect container.")
 
+            # 5F. Periodic 5-day Inactive Group Auto-Leave & Cleanup Sweep (every 15 minutes)
+            global _LAST_INACTIVE_SWEEP_MONO
+            if GLOBAL_BOT is not None and (now - _LAST_INACTIVE_SWEEP_MONO) >= 900.0:
+                _LAST_INACTIVE_SWEEP_MONO = now
+                try:
+                    await sweep_inactive_groups(GLOBAL_BOT)
+                except Exception as sweep_err:
+                    print(f"[INACTIVE CLEANUP ERROR] Sweep notice: {sweep_err}", flush=True)
+
             # Trigger Python garbage collection
             gc.collect()
 
@@ -11692,6 +11850,11 @@ async def main() -> None:
     if MongoDBManager.is_connected():
         await DatabaseService.hydrate_settings_cache(CHAT_SETTINGS, CHAT_TITLES)
         _HYDRATED_SETTINGS_CHATS.update(CHAT_SETTINGS.keys())
+        now_boot_ts = time.time()
+        for cid, sdict in CHAT_SETTINGS.items():
+            if cid < 0:
+                raw_act = sdict.get("last_activity_at")
+                LAST_GROUP_ACTIVITY_TS[cid] = float(raw_act) if isinstance(raw_act, (int, float)) and float(raw_act) > 0 else now_boot_ts
         await DatabaseService.hydrate_warn_cache(WARN_CACHE, WARN_TIMESTAMPS)
         await DatabaseService.hydrate_accepted_members_cache(ACCEPTED_MEMBERS_CACHE)
         await DatabaseService.hydrate_profile_exemptions(PROFILE_EXEMPTIONS_CACHE)

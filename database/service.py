@@ -1063,3 +1063,73 @@ class DatabaseService:
         except Exception as e:
             print(f"[DATABASE ERROR] Failed to query schedule logs: {e}")
         return rows
+
+    # --------------------------------------------------------------------------
+    # 11. Inactive Group Activity Tracking & Full Group Data Purge
+    # --------------------------------------------------------------------------
+    @staticmethod
+    async def touch_chat_activity(chat_id: int, chat_title: Optional[str], activity_ts: float) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            now_dt = datetime.fromtimestamp(float(activity_ts), tz=timezone.utc)
+            upd: Dict[str, Any] = {
+                "last_activity_at": float(activity_ts),
+                "metadata.last_active_at": now_dt,
+            }
+            if chat_title:
+                upd["chat_title"] = str(chat_title)
+            res = await db.chat_settings.update_one({"chat_id": int(chat_id)}, {"$set": upd})
+            return bool(res.matched_count)
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to update activity for chat {chat_id}: {e}")
+            return False
+
+    @classmethod
+    def touch_chat_activity_background(cls, chat_id: int, chat_title: Optional[str], activity_ts: float) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.touch_chat_activity(chat_id, chat_title, activity_ts))
+
+    @staticmethod
+    async def purge_group_data(chat_id: int, chat_title: Optional[str] = None) -> Dict[str, int]:
+        """Completely removes all persistent data belonging to a left/inactive group across all collections."""
+        db = get_db()
+        cid = int(chat_id)
+        summary: Dict[str, int] = {}
+        if db is None:
+            return summary
+        try:
+            targets = [
+                ("chat_settings", db.chat_settings, {"chat_id": cid}),
+                ("user_warnings", db.user_warnings, {"chat_id": cid}),
+                ("moderation_audit_logs", db.moderation_audit_logs, {"chat_id": cid}),
+                ("reports", db.reports, {"chat_id": cid}),
+                ("mention_schedules", db.mention_schedules, {"chat_id": cid}),
+                ("profile_exemptions", db.profile_exemptions, {"chat_id": cid}),
+                ("authorized_admins", db.authorized_admins, {"chat_id": cid}),
+                ("message_schedules", db.message_schedules, {"scope": "GROUP", "chat_id": cid}),
+                ("schedule_states", db.schedule_states, {"chat_id": cid}),
+                ("schedule_logs", db.schedule_logs, {"chat_id": cid}),
+            ]
+            for name, coll, flt in targets:
+                res = await coll.delete_many(flt)
+                summary[name] = int(getattr(res, "deleted_count", 0))
+
+            # Clean global schedule references to this group
+            await db.message_schedules.update_many(
+                {"scope": "GLOBAL"},
+                {"$pull": {"included_chat_ids": cid, "excluded_chat_ids": cid}},
+            )
+
+            # Remove group from accepted_members & delete members who belong to no remaining groups
+            pull_spec: Dict[str, Any] = {"chat_ids": cid}
+            if chat_title:
+                pull_spec["chat_titles"] = str(chat_title)
+            await db.accepted_members.update_many({"chat_ids": cid}, {"$pull": pull_spec})
+            res_am = await db.accepted_members.delete_many({"chat_ids": {"$size": 0}})
+            summary["accepted_members_deleted"] = int(getattr(res_am, "deleted_count", 0))
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to purge data for chat {cid}: {e}")
+        return summary

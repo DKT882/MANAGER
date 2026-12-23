@@ -982,6 +982,83 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_inactive_group_5day_autoleave_and_full_purge(self):
+        import asyncio
+        import time
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from database import DatabaseService, MongoDBManager
+
+        async def _run():
+            bot.CHAT_SETTINGS.clear()
+            bot.CHAT_TITLES.clear()
+            bot.LAST_GROUP_ACTIVITY_TS.clear()
+            bot.ACCEPTED_MEMBERS_CACHE.clear()
+            bot.WARN_CACHE.clear()
+            bot.MESSAGE_SCHEDULER.clear_runtime_state()
+
+            stale_cid = -100901001
+            active_cid = -100902002
+            now_ts = time.time()
+            six_days_ago = now_ts - (5 * 86400 + 60)
+            two_days_ago = now_ts - (2 * 86400)
+
+            _ = bot.CHAT_SETTINGS[stale_cid]
+            bot.CHAT_TITLES[stale_cid] = "Dead Group"
+            bot.LAST_GROUP_ACTIVITY_TS[stale_cid] = six_days_ago
+            bot.WARN_CACHE[stale_cid][701] = 2
+
+            _ = bot.CHAT_SETTINGS[active_cid]
+            bot.CHAT_TITLES[active_cid] = "Active Group"
+            bot.LAST_GROUP_ACTIVITY_TS[active_cid] = two_days_ago
+
+            # Member 701 only in Dead Group -> should be pruned; Member 702 in both -> stays with Active Group only
+            bot.ACCEPTED_MEMBERS_CACHE[701] = {"user_id": 701, "chat_ids": [stale_cid], "chat_titles": ["Dead Group"]}
+            bot.ACCEPTED_MEMBERS_CACHE[702] = {"user_id": 702, "chat_ids": [stale_cid, active_cid], "chat_titles": ["Dead Group", "Active Group"]}
+
+            with patch.object(DatabaseService, "upsert_message_schedule", new=AsyncMock(return_value=True)), \
+                 patch.object(DatabaseService, "delete_message_schedule", new=AsyncMock(return_value=True)), \
+                 patch.object(DatabaseService, "upsert_schedule_state_background", new=MagicMock()), \
+                 patch.object(DatabaseService, "purge_group_data", new=AsyncMock(return_value={"chat_settings": 1})) as mock_purge_db, \
+                 patch.object(MongoDBManager, "is_connected", return_value=True), \
+                 patch.object(bot.MENTION_SCHEDULER, "delete_schedule", new=AsyncMock()), \
+                 patch.object(bot.MENTION_MANAGER, "cancel_operation", new=AsyncMock()):
+
+                await bot.MESSAGE_SCHEDULER.create_schedule({
+                    "name": "Dead Local",
+                    "scope": "GROUP",
+                    "chat_id": stale_cid,
+                    "message": {"msg_type": "text", "text": "Hi"},
+                })
+
+                mock_bot = MagicMock()
+                mock_bot.id = 999
+                mock_bot.leave_chat = AsyncMock(return_value=True)
+                mock_bot.get_chat_member = AsyncMock(side_effect=Exception("skip"))
+
+                left = await bot.sweep_inactive_groups(mock_bot, now_ts=now_ts)
+                self.assertEqual(left, [stale_cid])
+                mock_bot.leave_chat.assert_awaited_once_with(chat_id=stale_cid)
+                mock_purge_db.assert_awaited_once_with(stale_cid, chat_title="Dead Group")
+
+                # Stale group & its local schedule & solo member vanish everywhere; Active group untouched
+                self.assertNotIn(stale_cid, bot.CHAT_SETTINGS)
+                self.assertNotIn(stale_cid, bot.WARN_CACHE)
+                self.assertEqual(bot.MESSAGE_SCHEDULER.list_local_schedules(stale_cid), [])
+                self.assertNotIn(701, bot.ACCEPTED_MEMBERS_CACHE)
+                self.assertEqual(bot.ACCEPTED_MEMBERS_CACHE[702]["chat_ids"], [active_cid])
+                self.assertEqual(bot.ACCEPTED_MEMBERS_CACHE[702]["chat_titles"], ["Active Group"])
+                self.assertIn(active_cid, bot.CHAT_SETTINGS)
+
+                # Dashboard groups snapshot excludes dead group
+                snap = await bot.get_scheduler_groups_snapshot(mock_bot)
+                self.assertEqual([g["chat_id"] for g in snap], [active_cid])
+
+                # Real incoming message resets 5-day clock for active_cid
+                bot._record_group_activity(active_cid, "Active Group", now_epoch=now_ts)
+                self.assertAlmostEqual(bot.LAST_GROUP_ACTIVITY_TS[active_cid], now_ts, places=1)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
