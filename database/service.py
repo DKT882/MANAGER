@@ -890,3 +890,176 @@ class DatabaseService:
         except Exception as e:
             print(f"[DATABASE ERROR] Failed to delete authorized admin ({chat_id}, {user_id}): {e}")
             return False
+
+    # --------------------------------------------------------------------------
+    # 10. Advanced Message Scheduler (Schedules, Execution States, Execution Logs)
+    # --------------------------------------------------------------------------
+    @staticmethod
+    async def load_all_message_schedules() -> list:
+        db = get_db()
+        if db is None:
+            return []
+        docs = []
+        try:
+            async for doc in db.message_schedules.find({}, {"_id": 0}):
+                docs.append(doc)
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to load message schedules: {e}")
+        return docs
+
+    @staticmethod
+    async def upsert_message_schedule(sched_dict: Dict[str, Any]) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            payload = dict(sched_dict)
+            payload["updated_at"] = datetime.now(timezone.utc)
+            await db.message_schedules.update_one(
+                {"schedule_id": payload["schedule_id"]},
+                {"$set": payload},
+                upsert=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to upsert message schedule {sched_dict.get('schedule_id')}: {e}")
+            return False
+
+    @classmethod
+    def upsert_message_schedule_background(cls, sched_dict: Dict[str, Any]) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.upsert_message_schedule(sched_dict))
+
+    @staticmethod
+    async def delete_message_schedule(schedule_id: str) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            await db.message_schedules.delete_one({"schedule_id": str(schedule_id)})
+            await db.schedule_states.delete_many({"schedule_id": str(schedule_id)})
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to delete message schedule {schedule_id}: {e}")
+            return False
+
+    @staticmethod
+    async def load_all_schedule_states() -> list:
+        db = get_db()
+        if db is None:
+            return []
+        docs = []
+        try:
+            async for doc in db.schedule_states.find({}, {"_id": 0}):
+                docs.append(doc)
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to load schedule states: {e}")
+        return docs
+
+    @staticmethod
+    async def upsert_schedule_state(state_dict: Dict[str, Any]) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            payload = dict(state_dict)
+            await db.schedule_states.update_one(
+                {"schedule_id": payload["schedule_id"], "chat_id": int(payload["chat_id"])},
+                {"$set": payload},
+                upsert=True,
+            )
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to upsert schedule state: {e}")
+            return False
+
+    @classmethod
+    def upsert_schedule_state_background(cls, state_dict: Dict[str, Any]) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.upsert_schedule_state(state_dict))
+
+    @staticmethod
+    async def claim_schedule_state_lock(
+        schedule_id: str,
+        chat_id: int,
+        owner: str,
+        now_dt: datetime,
+        expires_at: datetime,
+    ) -> bool:
+        """
+        Atomic distributed lock claim for multi-worker safety & abandoned-lock recovery.
+        Returns True if this worker owns the lease, or True in pure in-memory mode.
+        """
+        db = get_db()
+        if db is None:
+            return True
+        try:
+            res = await db.schedule_states.update_one(
+                {
+                    "schedule_id": str(schedule_id),
+                    "chat_id": int(chat_id),
+                    "$or": [
+                        {"lock_owner": None},
+                        {"lock_owner": {"$exists": False}},
+                        {"lock_expires_at": None},
+                        {"lock_expires_at": {"$lt": now_dt}},
+                        {"lock_owner": owner},
+                    ],
+                },
+                {
+                    "$set": {"lock_owner": owner, "lock_expires_at": expires_at},
+                    "$setOnInsert": {"prev_message_ids": [], "retry_count": 0, "status": "idle"},
+                },
+                upsert=True,
+            )
+            return bool(res.matched_count or res.upserted_id or res.modified_count)
+        except Exception as e:
+            # E11000 DuplicateKeyError happens when peer worker holds active non-expired lease
+            err_code = getattr(e, "code", None)
+            if err_code == 11000 or "duplicate key" in str(e).lower():
+                return False
+            print(f"[DATABASE ERROR] Failed to claim schedule lock ({schedule_id}, {chat_id}): {e}")
+            return False
+
+    @staticmethod
+    async def insert_schedule_log(log_dict: Dict[str, Any]) -> bool:
+        db = get_db()
+        if db is None:
+            return False
+        try:
+            await db.schedule_logs.insert_one(dict(log_dict))
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to insert schedule log: {e}")
+            return False
+
+    @classmethod
+    def insert_schedule_log_background(cls, log_dict: Dict[str, Any]) -> None:
+        if not MongoDBManager.is_connected():
+            return
+        asyncio.create_task(cls.insert_schedule_log(log_dict))
+
+    @staticmethod
+    async def query_schedule_logs(
+        schedule_id: Optional[str] = None,
+        chat_id: Optional[int] = None,
+        limit: int = 50,
+    ) -> list:
+        db = get_db()
+        if db is None:
+            return []
+        q: Dict[str, Any] = {}
+        if schedule_id:
+            q["schedule_id"] = str(schedule_id)
+        if chat_id is not None:
+            q["chat_id"] = int(chat_id)
+        rows = []
+        try:
+            cursor = db.schedule_logs.find(q, {"_id": 0}).sort("executed_at", -1).limit(max(1, min(200, int(limit))))
+            async for doc in cursor:
+                rows.append(doc)
+        except Exception as e:
+            print(f"[DATABASE ERROR] Failed to query schedule logs: {e}")
+        return rows

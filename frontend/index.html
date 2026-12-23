@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Manager — Accepted Members & Broadcast</title>
+<title>Manager — Console & Message Scheduler</title>
 <style>
   :root {
     --bg-dark: #0e1621;
@@ -17,42 +17,55 @@
     --border-color: #242f3d;
     --success: #4fae4e;
     --danger: #e53935;
+    --warning: #f59e0b;
     --badge-bg: rgba(82, 136, 193, 0.15);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
   body { background: var(--bg-dark); color: var(--text-primary); padding: 20px; min-height: 100vh; }
-  .container { max-width: 1280px; margin: 0 auto; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; margin-bottom: 20px; gap: 16px; border-bottom: 1px solid var(--border-color); padding-bottom: 16px; }
+  .container { max-width: 1360px; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 16px; border-bottom: 1px solid var(--border-color); padding-bottom: 14px; }
   .brand { display: flex; align-items: center; gap: 12px; }
   .brand-icon { font-size: 30px; }
   .brand-title { font-size: 20px; font-weight: 700; color: #fff; }
   .brand-sub { font-size: 12px; color: var(--text-secondary); }
-  .stats-badges { display: flex; gap: 10px; flex-wrap: wrap; }
+  .stats-badges { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
   .stat-badge { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 8px; padding: 8px 14px; display: flex; align-items: center; gap: 8px; font-size: 13px; }
   .stat-val { font-weight: 700; color: var(--accent-blue); }
+  .nav-tabs { display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
+  .nav-tab { background: var(--card-bg); border: 1px solid var(--border-color); color: var(--text-secondary); padding: 10px 18px; border-radius: 10px; cursor: pointer; font-size: 13px; font-weight: 600; transition: all .2s; }
+  .nav-tab:hover { color: #fff; border-color: var(--accent-blue); }
+  .nav-tab.active { background: var(--accent); color: #fff; border-color: var(--accent-blue); }
+  .sub-tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+  .sub-tab { background: #131c26; border: 1px solid var(--border-color); color: var(--text-secondary); padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600; }
+  .sub-tab.active { background: #242f3d; color: #fff; border-color: var(--accent-blue); }
   .grid { display: grid; grid-template-columns: 380px 1fr; gap: 20px; }
-  @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
-  .card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
-  .card-header { background: var(--card-header); padding: 12px 18px; font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+  .sched-grid { display: grid; grid-template-columns: 1fr 420px; gap: 20px; align-items: start; }
+  @media (max-width: 1040px) { .grid, .sched-grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; margin-bottom: 16px; }
+  .card-header { background: var(--card-header); padding: 12px 18px; font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
   .card-body { padding: 16px; flex: 1; display: flex; flex-direction: column; }
-  .form-group { margin-bottom: 14px; }
-  label { display: block; font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.5px; }
-  textarea, input[type="text"], select { width: 100%; background: #0e1621; border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; color: #fff; font-size: 13px; outline: none; transition: border-color .2s; }
-  textarea:focus, input[type="text"]:focus, select:focus { border-color: var(--accent-blue); }
-  textarea { resize: vertical; min-height: 130px; line-height: 1.4; font-family: monospace; }
-  .tag-btns { display: flex; gap: 6px; margin-bottom: 8px; }
-  .tag-btn { background: #242f3d; border: 1px solid #3a4756; color: #7f91a4; font-size: 11px; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+  .form-group { margin-bottom: 13px; }
+  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 640px) { .form-row { grid-template-columns: 1fr; } }
+  label { display: block; font-size: 11px; font-weight: 600; color: var(--text-secondary); margin-bottom: 5px; text-transform: uppercase; letter-spacing: 0.5px; }
+  textarea, input[type="text"], input[type="number"], input[type="password"], select { width: 100%; background: #0e1621; border: 1px solid var(--border-color); border-radius: 8px; padding: 9px 12px; color: #fff; font-size: 13px; outline: none; transition: border-color .2s; }
+  textarea:focus, input:focus, select:focus { border-color: var(--accent-blue); }
+  textarea { resize: vertical; min-height: 110px; line-height: 1.4; font-family: monospace; }
+  .tag-btns { display: flex; gap: 5px; margin-bottom: 8px; flex-wrap: wrap; }
+  .tag-btn { background: #242f3d; border: 1px solid #3a4756; color: #9fb0c3; font-size: 11px; padding: 4px 8px; border-radius: 4px; cursor: pointer; }
   .tag-btn:hover { color: #fff; border-color: var(--accent-blue); }
-  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-size: 13px; font-weight: 600; padding: 10px 18px; border-radius: 8px; border: none; cursor: pointer; transition: background .2s, opacity .2s; }
-  .btn-primary { background: var(--accent); color: #fff; width: 100%; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; font-weight: 600; padding: 9px 16px; border-radius: 8px; border: none; cursor: pointer; transition: background .2s, opacity .2s; }
+  .btn-primary { background: var(--accent); color: #fff; }
   .btn-primary:hover { background: var(--accent-hover); }
   .btn-secondary { background: #242f3d; color: var(--text-primary); padding: 6px 12px; font-size: 12px; }
   .btn-secondary:hover { background: #313f52; }
+  .btn-success { background: #2e7d32; color: #fff; padding: 6px 12px; font-size: 12px; }
+  .btn-danger { background: #b71c1c; color: #fff; padding: 6px 12px; font-size: 12px; }
   .btn:disabled { opacity: 0.5; cursor: not-allowed; }
   .toolbar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px; }
-  .search-wrap { display: flex; gap: 8px; flex: 1; min-width: 260px; }
-  .actions-wrap { display: flex; gap: 8px; align-items: center; }
-  .table-container { max-height: 580px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; background: #0e1621; }
+  .search-wrap { display: flex; gap: 8px; flex: 1; min-width: 240px; }
+  .actions-wrap { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .table-container { max-height: 540px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px; background: #0e1621; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
   th { background: #1c2734; padding: 10px 12px; position: sticky; top: 0; z-index: 2; border-bottom: 1px solid var(--border-color); font-weight: 600; color: var(--text-secondary); font-size: 12px; }
   td { padding: 10px 12px; border-bottom: 1px solid var(--border-color); vertical-align: middle; }
@@ -62,12 +75,41 @@
   .user-name { font-weight: 600; color: #fff; }
   .user-id { font-size: 11px; color: var(--text-secondary); font-family: monospace; }
   .group-pill { display: inline-block; background: var(--badge-bg); color: var(--accent-blue); padding: 2px 6px; border-radius: 4px; font-size: 11px; margin: 1px 2px; }
+  .pill-ok { background: rgba(79, 174, 78, 0.18); color: #6ee777; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .pill-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .pill-err { background: rgba(229, 57, 53, 0.2); color: #ff7b78; padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; }
   .progress-box { display: none; margin-top: 14px; background: #0e1621; border-radius: 8px; padding: 12px; }
   .progress-bar-bg { width: 100%; height: 8px; background: #242f3d; border-radius: 4px; overflow: hidden; margin-top: 8px; }
   .progress-bar-fill { width: 0%; height: 100%; background: var(--accent-blue); transition: width .3s; }
   .status-text { font-size: 12px; color: var(--text-secondary); display: flex; justify-content: space-between; }
-  .empty-msg { text-align: center; padding: 40px; color: var(--text-secondary); }
+  .empty-msg { text-align: center; padding: 30px; color: var(--text-secondary); }
   .toast { position: fixed; bottom: 20px; right: 20px; background: #1c2734; border: 1px solid var(--accent-blue); color: #fff; padding: 12px 18px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.5); z-index: 100; font-size: 13px; display: none; }
+  .hidden { display: none !important; }
+  .toggle-row { display: flex; gap: 14px; flex-wrap: wrap; margin-bottom: 12px; }
+  .check-pill { display: inline-flex; align-items: center; gap: 7px; background: #0e1621; border: 1px solid var(--border-color); padding: 7px 11px; border-radius: 8px; font-size: 12px; cursor: pointer; }
+  .tg-preview-wrap { background: #0b121b; border: 1px solid var(--border-color); border-radius: 12px; padding: 14px; }
+  .tg-bubble { background: #182533; border-radius: 12px; padding: 12px 14px; max-width: 100%; font-size: 13.5px; line-height: 1.45; word-break: break-word; }
+  .tg-media-banner { background: #0e1621; border: 1px dashed #3a4756; border-radius: 8px; padding: 12px; margin-bottom: 8px; text-align: center; font-size: 12px; color: var(--accent-blue); }
+  .tg-kb { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
+  .tg-kb-row { display: flex; gap: 5px; }
+  .tg-kb-btn { flex: 1; text-align: center; padding: 8px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; color: #fff; text-decoration: none; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.08); }
+  .tg-kb-btn.style-primary { background: #2b6cb0; }
+  .tg-kb-btn.style-success { background: #2f855a; }
+  .tg-kb-btn.style-danger { background: #c53030; }
+  .btn-builder-row { background: #0e1621; border: 1px solid var(--border-color); border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+  .btn-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 6px; background: #242f3d; font-size: 12px; margin: 3px; cursor: grab; border: 1px solid #3a4756; }
+  .btn-chip.style-primary { border-color: #3b82f6; }
+  .btn-chip.style-success { border-color: #22c55e; }
+  .btn-chip.style-danger { border-color: #ef4444; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi-box { background: #0e1621; border: 1px solid var(--border-color); border-radius: 10px; padding: 12px; }
+  .kpi-label { font-size: 11px; color: var(--text-secondary); text-transform: uppercase; }
+  .kpi-val { font-size: 20px; font-weight: 700; color: #fff; margin-top: 4px; }
+  .sched-card { background: #0e1621; border: 1px solid var(--border-color); border-radius: 10px; padding: 12px; margin-bottom: 10px; }
+  .sched-card-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .sched-meta { font-size: 12px; color: var(--text-secondary); display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .group-item { padding: 10px 12px; border-bottom: 1px solid var(--border-color); cursor: pointer; display: flex; justify-content: space-between; align-items: center; }
+  .group-item:hover, .group-item.active { background: rgba(82, 136, 193, 0.12); }
 </style>
 </head>
 <body>
@@ -77,7 +119,7 @@
       <div class="brand-icon">🛡️</div>
       <div>
         <div class="brand-title">Manager Bot Console</div>
-        <div class="brand-sub">Global Unified Accepted Members Registry & Broadcast</div>
+        <div class="brand-sub">Global Unified Accepted Members Registry &amp; Advanced Message Scheduler</div>
       </div>
     </div>
     <div class="stats-badges">
@@ -88,86 +130,338 @@
     </div>
   </header>
 
-  <div class="grid">
-    <!-- BROADCAST COMPOSER -->
-    <div class="card">
-      <div class="card-header">
-        <span>📢 Compose Broadcast Message</span>
-        <span id="selected-badge" style="font-size:12px;color:var(--accent-blue)">0 Selected</span>
+  <div class="nav-tabs">
+    <button class="nav-tab active" id="tab-members" onclick="switchMainTab('members')">👥 Members &amp; Broadcast</button>
+    <button class="nav-tab" id="tab-scheduler" onclick="switchMainTab('scheduler')">📅 Message Scheduler</button>
+  </div>
+
+  <!-- VIEW 1: ACCEPTED MEMBERS & BROADCAST (PRESERVED) -->
+  <div id="view-members">
+    <div class="grid">
+      <div class="card">
+        <div class="card-header">
+          <span>📢 Compose Broadcast Message</span>
+          <span id="selected-badge" style="font-size:12px;color:var(--accent-blue)">0 Selected</span>
+        </div>
+        <div class="card-body">
+          <div class="form-group">
+            <label>Target Audience</label>
+            <select id="target-mode" onchange="updateTargetMode()">
+              <option value="selected">Selected Members</option>
+              <option value="filtered">All Filtered Members</option>
+              <option value="all">All Global Members</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Message Content (HTML Supported)</label>
+            <div class="tag-btns">
+              <button class="tag-btn" onclick="insertTag('b')">&lt;b&gt;Bold&lt;/b&gt;</button>
+              <button class="tag-btn" onclick="insertTag('i')">&lt;i&gt;Italic&lt;/i&gt;</button>
+              <button class="tag-btn" onclick="insertTag('code')">&lt;code&gt;Code&lt;/code&gt;</button>
+              <button class="tag-btn" onclick="insertLink()">&lt;a&gt;Link&lt;/a&gt;</button>
+            </div>
+            <textarea id="broadcast-msg" placeholder="Type your broadcast announcement here...&#10;&#10;Supports {name}, {chat_title}, HTML tags like &lt;b&gt;bold&lt;/b&gt;, &lt;a href='...'&gt;links&lt;/a&gt;."></textarea>
+          </div>
+          <button id="send-btn" class="btn btn-primary" style="width:100%" onclick="submitBroadcast()">🚀 Send Broadcast</button>
+          <div id="progress-box" class="progress-box">
+            <div class="status-text">
+              <span id="progress-status">Dispatching messages...</span>
+              <span id="progress-percent">0%</span>
+            </div>
+            <div class="progress-bar-bg"><div id="progress-bar-fill" class="progress-bar-fill"></div></div>
+          </div>
+        </div>
       </div>
-      <div class="card-body">
-        <div class="form-group">
-          <label>Target Audience</label>
-          <select id="target-mode" onchange="updateTargetMode()">
-            <option value="selected">Selected Members (<span id="opt-sel-count">0</span>)</option>
-            <option value="filtered">All Filtered Members</option>
-            <option value="all">All Global Members</option>
-          </select>
+
+      <div class="card">
+        <div class="card-header">
+          <span>👥 Request-Accepted Members Registry</span>
+          <button class="btn btn-secondary" onclick="fetchMembers()">🔄 Refresh</button>
         </div>
-
-        <div class="form-group">
-          <label>Message Content (HTML Supported)</label>
-          <div class="tag-btns">
-            <button class="tag-btn" onclick="insertTag('b')">&lt;b&gt;Bold&lt;/b&gt;</button>
-            <button class="tag-btn" onclick="insertTag('i')">&lt;i&gt;Italic&lt;/i&gt;</button>
-            <button class="tag-btn" onclick="insertTag('code')">&lt;code&gt;Code&lt;/code&gt;</button>
-            <button class="tag-btn" onclick="insertLink()">&lt;a&gt;Link&lt;/a&gt;</button>
+        <div class="card-body">
+          <div class="toolbar">
+            <div class="search-wrap">
+              <input type="text" id="search-input" placeholder="🔍 Search by name, @username, or User ID..." oninput="filterTable()">
+              <select id="group-filter" style="max-width:180px;" onchange="filterTable()"><option value="">All Groups</option></select>
+            </div>
+            <div class="actions-wrap">
+              <button class="btn btn-secondary" onclick="selectAllFiltered(true)">Select All</button>
+              <button class="btn btn-secondary" onclick="selectAllFiltered(false)">Clear</button>
+            </div>
           </div>
-          <textarea id="broadcast-msg" placeholder="Type your broadcast announcement here...&#10;&#10;Supports {name}, {chat_title}, HTML tags like &lt;b&gt;bold&lt;/b&gt;, &lt;a href='...'&gt;links&lt;/a&gt;."></textarea>
-        </div>
-
-        <button id="send-btn" class="btn btn-primary" onclick="submitBroadcast()">
-          🚀 Send Broadcast
-        </button>
-
-        <div id="progress-box" class="progress-box">
-          <div class="status-text">
-            <span id="progress-status">Dispatching messages...</span>
-            <span id="progress-percent">0%</span>
-          </div>
-          <div class="progress-bar-bg">
-            <div id="progress-bar-fill" class="progress-bar-fill"></div>
+          <div class="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:36px;"><input type="checkbox" id="master-checkbox" onchange="toggleMasterCheckbox(this)"></th>
+                  <th>Member</th>
+                  <th>Username</th>
+                  <th>Groups</th>
+                  <th>Last Accepted</th>
+                  <th>Approvals</th>
+                </tr>
+              </thead>
+              <tbody id="members-table-body"><tr><td colspan="6" class="empty-msg">Loading accepted members registry...</td></tr></tbody>
+            </table>
           </div>
         </div>
       </div>
     </div>
+  </div>
 
-    <!-- MEMBERS REGISTRY & SELECTOR -->
-    <div class="card">
-      <div class="card-header">
-        <span>👥 Request-Accepted Members Registry</span>
-        <button class="btn btn-secondary" onclick="fetchMembers()">🔄 Refresh</button>
-      </div>
+  <!-- VIEW 2: ADVANCED MESSAGE SCHEDULER -->
+  <div id="view-scheduler" class="hidden">
+    <!-- Auth Gate -->
+    <div id="sched-auth-box" class="card" style="max-width:460px;margin:30px auto;">
+      <div class="card-header"><span>🔐 Dashboard Owner Authentication</span></div>
       <div class="card-body">
-        <div class="toolbar">
-          <div class="search-wrap">
-            <input type="text" id="search-input" placeholder="🔍 Search by name, @username, or User ID..." oninput="filterTable()">
-            <select id="group-filter" style="max-width:180px;" onchange="filterTable()">
-              <option value="">All Groups</option>
-            </select>
+        <p style="font-size:13px;color:var(--text-secondary);margin-bottom:14px;">
+          Global and Group Message Scheduler controls require authenticated dashboard credentials (<code>DASHBOARD_ADMIN_SECRET</code>).
+        </p>
+        <div class="form-group">
+          <label>Dashboard Password / Secret</label>
+          <input type="password" id="sched-login-pass" placeholder="Enter DASHBOARD_ADMIN_SECRET..." onkeydown="if(event.key==='Enter')loginScheduler()">
+        </div>
+        <button class="btn btn-primary" style="width:100%" onclick="loginScheduler()">🔓 Sign In to Scheduler</button>
+      </div>
+    </div>
+
+    <!-- Authenticated Scheduler Console -->
+    <div id="sched-main-box" class="hidden">
+      <div class="toolbar">
+        <div class="sub-tabs" style="margin-bottom:0;">
+          <button class="sub-tab active" id="subtab-global" onclick="switchSchedSubTab('global')">🌐 Global Schedules</button>
+          <button class="sub-tab" id="subtab-groups" onclick="switchSchedSubTab('groups')">💬 Group Schedules</button>
+          <button class="sub-tab" id="subtab-monitor" onclick="switchSchedSubTab('monitor')">📊 Monitoring &amp; Logs</button>
+        </div>
+        <div class="actions-wrap">
+          <button class="btn btn-primary" onclick="openNewScheduleForm()">➕ New Schedule</button>
+          <button class="btn btn-secondary" onclick="refreshSchedulerAll()">🔄 Sync</button>
+          <button class="btn btn-secondary" onclick="logoutScheduler()">🚪 Sign Out</button>
+        </div>
+      </div>
+
+      <!-- SUBTAB: MONITORING & STATS -->
+      <div id="sched-panel-monitor" class="hidden">
+        <div class="kpi-grid" id="sched-kpi-grid"></div>
+        <div class="card">
+          <div class="card-header"><span>📜 Recent Execution History &amp; Errors</span></div>
+          <div class="card-body">
+            <div class="table-container">
+              <table>
+                <thead><tr><th>Time (UTC)</th><th>Schedule</th><th>Group ID</th><th>Trigger</th><th>Result</th><th>Msg IDs</th><th>Error</th></tr></thead>
+                <tbody id="sched-logs-body"><tr><td colspan="7" class="empty-msg">No execution logs yet.</td></tr></tbody>
+              </table>
+            </div>
           </div>
-          <div class="actions-wrap">
-            <button class="btn btn-secondary" onclick="selectAllFiltered(true)">Select All</button>
-            <button class="btn btn-secondary" onclick="selectAllFiltered(false)">Clear</button>
+        </div>
+      </div>
+
+      <!-- SUBTAB: GLOBAL & GROUP SCHEDULES + COMPOSER -->
+      <div id="sched-panel-workspace" class="sched-grid">
+        <!-- LEFT COLUMN: LIST OR GROUP PICKER -->
+        <div>
+          <div id="global-list-card" class="card">
+            <div class="card-header"><span>🌐 Global Schedules (Owner Exclusive)</span><span id="global-count-badge" class="group-pill">0</span></div>
+            <div class="card-body" id="global-schedules-list"><div class="empty-msg">No global schedules configured.</div></div>
+          </div>
+
+          <div id="group-picker-card" class="card hidden">
+            <div class="card-header"><span>💬 Connected Groups</span><input type="text" id="sched-group-search" placeholder="🔍 Filter groups..." style="max-width:210px;padding:6px 10px;" oninput="renderGroupPicker()"></div>
+            <div class="card-body" style="padding:0;">
+              <div id="sched-group-list" style="max-height:240px;overflow-y:auto;"></div>
+            </div>
+          </div>
+
+          <div id="group-list-card" class="card hidden">
+            <div class="card-header"><span id="selected-group-title">Select a Group</span><span id="group-perm-badge" class="group-pill">-</span></div>
+            <div class="card-body" id="group-schedules-list"><div class="empty-msg">Select a connected group above to manage its local schedules.</div></div>
           </div>
         </div>
 
-        <div class="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th style="width:36px;"><input type="checkbox" id="master-checkbox" onchange="toggleMasterCheckbox(this)"></th>
-                <th>Member</th>
-                <th>Username</th>
-                <th>Groups</th>
-                <th>Last Accepted</th>
-                <th>Approvals</th>
-              </tr>
-            </thead>
-            <tbody id="members-table-body">
-              <tr><td colspan="6" class="empty-msg">Loading accepted members registry...</td></tr>
-            </tbody>
-          </table>
+        <!-- RIGHT COLUMN: COMPOSER & SCHEDULE EDITOR + LIVE PREVIEW -->
+        <div class="card">
+          <div class="card-header">
+            <span id="composer-title">➕ Schedule Composer</span>
+            <button class="btn btn-secondary" onclick="resetComposer()">Reset</button>
+          </div>
+          <div class="card-body">
+            <div class="form-row">
+              <div class="form-group">
+                <label>Schedule Name</label>
+                <input type="text" id="sc-name" placeholder="e.g. Daily Welcome Pin">
+              </div>
+              <div class="form-group">
+                <label>Scope</label>
+                <select id="sc-scope" onchange="onScopeChanged()">
+                  <option value="GLOBAL">🌐 Global (Multi-Group)</option>
+                  <option value="GROUP">💬 Local Group</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="sc-global-targets" class="form-group">
+              <div class="form-row">
+                <div>
+                  <label>Global Target Mode</label>
+                  <select id="sc-apply-mode">
+                    <option value="all">All Eligible Groups</option>
+                    <option value="selected">Selected Groups Only</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Auto-Apply New Groups</label>
+                  <select id="sc-apply-new">
+                    <option value="true">Enabled</option>
+                    <option value="false">Disabled</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row" style="margin-top:8px;">
+                <div><label>Included Group IDs (comma-sep)</label><input type="text" id="sc-included" placeholder="-100111, -100222"></div>
+                <div><label>Excluded Group IDs (comma-sep)</label><input type="text" id="sc-excluded" placeholder="-100333"></div>
+              </div>
+            </div>
+
+            <div id="sc-local-group-wrap" class="form-group hidden">
+              <label>Target Group Chat ID</label>
+              <input type="text" id="sc-chat-id" placeholder="-1001234567890">
+            </div>
+
+            <div class="toggle-row">
+              <label class="check-pill"><input type="checkbox" id="sc-active" checked> Active</label>
+              <label class="check-pill"><input type="checkbox" id="sc-del-prev"> Delete Previous</label>
+              <label class="check-pill"><input type="checkbox" id="sc-auto-reply"> Auto Reply</label>
+            </div>
+
+            <!-- DURATION CONTROLS -->
+            <div class="sched-card">
+              <div class="sched-card-top">
+                <label class="check-pill" style="margin:0;"><input type="checkbox" id="sc-dur-on" checked> ⏱️ Duration Trigger</label>
+                <select id="sc-dur-mode" style="max-width:160px;" onchange="toggleDurInputs()">
+                  <option value="FIXED">Fixed Interval</option>
+                  <option value="RANDOM">Random Range</option>
+                </select>
+              </div>
+              <div id="sc-dur-fixed-wrap" class="form-row">
+                <div><label>Interval (seconds, e.g. 60)</label><input type="number" id="sc-fixed-sec" min="5" value="60"></div>
+                <div>
+                  <label>Quick Preset</label>
+                  <select onchange="if(this.value)document.getElementById('sc-fixed-sec').value=this.value">
+                    <option value="">Choose preset...</option>
+                    <option value="10">10s</option>
+                    <option value="30">30s</option>
+                    <option value="60">1 Minute</option>
+                    <option value="120">2 Minutes</option>
+                    <option value="300">5 Minutes</option>
+                    <option value="600">10 Minutes</option>
+                  </select>
+                </div>
+              </div>
+              <div id="sc-dur-rand-wrap" class="form-row hidden">
+                <div><label>Min Seconds</label><input type="number" id="sc-min-sec" min="5" value="10"></div>
+                <div><label>Max Seconds</label><input type="number" id="sc-max-sec" min="5" value="120"></div>
+              </div>
+            </div>
+
+            <!-- KEYWORD CONTROLS -->
+            <div class="sched-card">
+              <div class="sched-card-top">
+                <label class="check-pill" style="margin:0;"><input type="checkbox" id="sc-kw-on"> 🔑 Target Keywords</label>
+                <select id="sc-kw-mode" style="max-width:150px;">
+                  <option value="contains">Contains</option>
+                  <option value="whole_word">Whole Word</option>
+                  <option value="exact">Exact Match</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <div><label>Keywords (comma-separated)</label><input type="text" id="sc-keywords" placeholder="hello, help, price"></div>
+                <div><label>Cooldown (sec)</label><input type="number" id="sc-kw-cool" min="0" value="5"></div>
+              </div>
+            </div>
+
+            <!-- MESSAGE COMPOSER -->
+            <div class="form-group">
+              <label>Message Type</label>
+              <select id="sc-msg-type" onchange="onMsgTypeChange();updateComposerPreview();">
+                <option value="text">Text Only / Text + Buttons</option>
+                <option value="photo">Photo / Image</option>
+                <option value="video">Video</option>
+                <option value="animation">GIF / Animation</option>
+                <option value="audio">Audio</option>
+                <option value="document">Document / File</option>
+                <option value="media_group">Media Album (2–10 items)</option>
+              </select>
+            </div>
+
+            <div id="sc-media-fields" class="hidden">
+              <div class="form-row">
+                <div class="form-group"><label>Upload Media to Telegram</label><input type="file" id="sc-media-file" onchange="uploadSchedulerMedia()" style="font-size:12px;"></div>
+                <div class="form-group"><label>Telegram file_id (Reused)</label><input type="text" id="sc-media-fid" placeholder="Auto-filled on upload" oninput="updateComposerPreview()"></div>
+              </div>
+              <div class="form-group"><label>Or Media URL</label><input type="text" id="sc-media-url" placeholder="https://..." oninput="updateComposerPreview()"></div>
+              <div id="sc-album-wrap" class="hidden form-group">
+                <label>Album Items</label>
+                <div id="sc-album-list"></div>
+                <button type="button" class="btn btn-secondary" onclick="addCurrentMediaToAlbum()">➕ Add Current Media to Album</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label id="sc-text-lbl">Message Text (HTML Supported)</label>
+              <div class="tag-btns">
+                <button type="button" class="tag-btn" onclick="insertScTag('b')">Bold</button>
+                <button type="button" class="tag-btn" onclick="insertScTag('i')">Italic</button>
+                <button type="button" class="tag-btn" onclick="insertScTag('u')">Underline</button>
+                <button type="button" class="tag-btn" onclick="insertScTag('s')">Strike</button>
+                <button type="button" class="tag-btn" onclick="insertScTag('tg-spoiler')">Spoiler</button>
+                <button type="button" class="tag-btn" onclick="insertScTag('code')">Code</button>
+                <button type="button" class="tag-btn" onclick="insertScLink()">Link</button>
+              </div>
+              <textarea id="sc-text" oninput="updateComposerPreview()" placeholder="Write scheduled message or caption..."></textarea>
+            </div>
+
+            <!-- INLINE BUTTON BUILDER (DRAG & DROP + STYLES) -->
+            <div class="sched-card">
+              <div class="sched-card-top">
+                <span style="font-size:12px;font-weight:700;">🔘 Inline URL Button Builder (Drag to Reorder)</span>
+                <button type="button" class="btn btn-secondary" onclick="addButtonRow()">➕ Row</button>
+              </div>
+              <div class="form-row" style="margin-bottom:8px;">
+                <input type="text" id="btn-title" placeholder="Button title">
+                <input type="text" id="btn-url" placeholder="https://t.me/...">
+              </div>
+              <div class="form-row" style="margin-bottom:8px;">
+                <select id="btn-style">
+                  <option value="default">Default Style</option>
+                  <option value="primary">Blue (Primary)</option>
+                  <option value="success">Green (Success)</option>
+                  <option value="danger">Red (Danger)</option>
+                </select>
+                <div style="display:flex;gap:6px;">
+                  <input type="number" id="btn-row-idx" min="0" value="0" style="max-width:75px;" title="Row index">
+                  <button type="button" class="btn btn-secondary" style="flex:1" onclick="addBuilderButton()">➕ Add Button</button>
+                </div>
+              </div>
+              <div id="btn-builder-rows"></div>
+            </div>
+
+            <!-- LIVE TELEGRAM PREVIEW -->
+            <div class="form-group">
+              <label>Live Telegram Preview</label>
+              <div class="tg-preview-wrap">
+                <div class="tg-bubble">
+                  <div id="preview-media" class="tg-media-banner hidden"></div>
+                  <div id="preview-text">Preview will appear here...</div>
+                </div>
+                <div id="preview-kb" class="tg-kb"></div>
+              </div>
+            </div>
+
+            <div class="actions-wrap">
+              <button type="button" class="btn btn-primary" style="flex:1" onclick="saveComposerSchedule()">💾 Save Schedule</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -181,12 +475,19 @@ let allMembers = [];
 let filteredMembers = [];
 let selectedUserIds = new Set();
 
+let schedToken = localStorage.getItem('mgr_sched_token') || '';
+let schedSubTab = 'global';
+let schedGroups = [];
+let selectedGroupId = null;
+let editingScheduleId = null;
+let builderRows = [[]];
+let albumItems = [];
+let dragBtnPos = null;
+
 function getApiBaseUrl() {
   const custom = localStorage.getItem('bot_backend_url');
   if (custom) return custom.replace(/\/$/, '');
-  if (window.location.hostname.includes('vercel.app')) {
-    return 'https://manager-f6vd.onrender.com';
-  }
+  if (window.location.hostname.includes('vercel.app')) return 'https://manager-f6vd.onrender.com';
   return '';
 }
 
@@ -199,89 +500,633 @@ function promptSetBackendUrl() {
   }
 }
 
+function switchMainTab(tab) {
+  document.getElementById('view-members').classList.toggle('hidden', tab !== 'members');
+  document.getElementById('view-scheduler').classList.toggle('hidden', tab !== 'scheduler');
+  document.getElementById('tab-members').classList.toggle('active', tab === 'members');
+  document.getElementById('tab-scheduler').classList.toggle('active', tab === 'scheduler');
+  if (tab === 'scheduler') checkSchedulerAuth();
+}
+
+async function apiFetch(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (schedToken) headers['Authorization'] = 'Bearer ' + schedToken;
+  const res = await fetch(getApiBaseUrl() + path, { ...opts, headers });
+  const data = await res.json().catch(() => ({ status: 'error', message: `HTTP ${res.status}` }));
+  if (res.status === 401 && path.includes('/api/scheduler/')) {
+    schedToken = '';
+    localStorage.removeItem('mgr_sched_token');
+    showAuthGate(true);
+  }
+  if (!res.ok || data.status === 'error') throw new Error(data.message || `HTTP ${res.status}`);
+  return data;
+}
+
+function showAuthGate(show) {
+  document.getElementById('sched-auth-box').classList.toggle('hidden', !show);
+  document.getElementById('sched-main-box').classList.toggle('hidden', show);
+}
+
+async function checkSchedulerAuth() {
+  if (!schedToken) { showAuthGate(true); return; }
+  try {
+    await apiFetch('/api/auth/me');
+    showAuthGate(false);
+    refreshSchedulerAll();
+  } catch (e) {
+    showAuthGate(true);
+  }
+}
+
+async function loginScheduler() {
+  const pwdEl = document.getElementById('sched-login-pass');
+  const pwd = pwdEl.value;
+  try {
+    const res = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: pwd }),
+    });
+    pwdEl.value = '';
+    schedToken = res.token;
+    localStorage.setItem('mgr_sched_token', schedToken);
+    showAuthGate(false);
+    showToast('Authenticated as Dashboard Owner.');
+    refreshSchedulerAll();
+  } catch (e) {
+    pwdEl.value = '';
+    showToast('Login failed: ' + e.message, true);
+  }
+}
+
+async function logoutScheduler() {
+  try {
+    if (schedToken) await apiFetch('/api/auth/logout', { method: 'POST' });
+  } catch (_) {}
+  schedToken = '';
+  localStorage.removeItem('mgr_sched_token');
+  showAuthGate(true);
+}
+
+function switchSchedSubTab(tab) {
+  schedSubTab = tab;
+  ['global', 'groups', 'monitor'].forEach(t => {
+    document.getElementById('subtab-' + t).classList.toggle('active', t === tab);
+  });
+  document.getElementById('sched-panel-monitor').classList.toggle('hidden', tab !== 'monitor');
+  document.getElementById('sched-panel-workspace').classList.toggle('hidden', tab === 'monitor');
+  document.getElementById('global-list-card').classList.toggle('hidden', tab !== 'global');
+  document.getElementById('group-picker-card').classList.toggle('hidden', tab !== 'groups');
+  document.getElementById('group-list-card').classList.toggle('hidden', tab !== 'groups');
+  if (tab === 'monitor') loadMonitorData();
+  else if (tab === 'groups') loadSchedulerGroups();
+  else loadGlobalSchedules();
+}
+
+async function refreshSchedulerAll() {
+  await Promise.allSettled([loadGlobalSchedules(), loadSchedulerGroups(), loadMonitorData()]);
+}
+
+async function loadGlobalSchedules() {
+  try {
+    const data = await apiFetch('/api/scheduler/schedules?scope=GLOBAL');
+    const list = data.schedules || [];
+    document.getElementById('global-count-badge').textContent = list.length;
+    const el = document.getElementById('global-schedules-list');
+    if (!list.length) { el.innerHTML = '<div class="empty-msg">No global schedules configured yet.</div>'; return; }
+    el.innerHTML = list.map(s => renderScheduleCard(s, true)).join('');
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function loadSchedulerGroups() {
+  try {
+    const data = await apiFetch('/api/scheduler/groups');
+    schedGroups = data.groups || [];
+    renderGroupPicker();
+    if (selectedGroupId) loadLocalSchedules(selectedGroupId);
+  } catch (e) { showToast(e.message, true); }
+}
+
+function renderGroupPicker() {
+  const q = (document.getElementById('sched-group-search').value || '').trim().toLowerCase();
+  const list = schedGroups.filter(g => !q || String(g.chat_title || '').toLowerCase().includes(q) || String(g.chat_id).includes(q));
+  const box = document.getElementById('sched-group-list');
+  if (!list.length) { box.innerHTML = '<div class="empty-msg">No matching groups connected.</div>'; return; }
+  box.innerHTML = list.map(g => `
+    <div class="group-item ${selectedGroupId === g.chat_id ? 'active' : ''}" onclick="selectSchedulerGroup(${g.chat_id})">
+      <div>
+        <div style="font-weight:600;font-size:13px;">${escapeHtml(g.chat_title || ('Group ' + g.chat_id))}</div>
+        <div style="font-size:11px;color:var(--text-secondary);font-family:monospace;">${g.chat_id} • ${escapeHtml(g.bot_status || 'Connected')}</div>
+      </div>
+      <div>
+        <span class="pill-ok">${g.active_local_count || 0} Active</span>
+        <span class="pill-warn">${g.paused_local_count || 0} Paused</span>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function selectSchedulerGroup(chatId) {
+  selectedGroupId = chatId;
+  renderGroupPicker();
+  const grp = schedGroups.find(g => g.chat_id === chatId);
+  document.getElementById('selected-group-title').textContent = grp ? `${grp.chat_title} (${chatId})` : String(chatId);
+  document.getElementById('group-perm-badge').textContent = grp ? (grp.bot_status || 'OK') : 'Connected';
+  document.getElementById('sc-chat-id').value = String(chatId);
+  await loadLocalSchedules(chatId);
+}
+
+async function loadLocalSchedules(chatId) {
+  try {
+    const data = await apiFetch(`/api/scheduler/schedules?scope=GROUP&chat_id=${chatId}`);
+    const list = data.schedules || [];
+    const el = document.getElementById('group-schedules-list');
+    if (!list.length) { el.innerHTML = '<div class="empty-msg">No local schedules in this group.</div>'; return; }
+    el.innerHTML = list.map(s => renderScheduleCard(s, false)).join('');
+  } catch (e) { showToast(e.message, true); }
+}
+
+function renderScheduleCard(s, isGlobal) {
+  const pill = s.active ? '<span class="pill-ok">ACTIVE</span>' : '<span class="pill-warn">PAUSED</span>';
+  const durDesc = s.duration_enabled
+    ? (s.duration_mode === 'RANDOM' ? `🎲 Random ${s.min_seconds}s–${s.max_seconds}s` : `⏱️ Fixed ${s.fixed_seconds}s`)
+    : '⏱️ Duration OFF';
+  const kwDesc = s.keywords_enabled ? `🔑 Keywords (${(s.keywords || []).length})` : '🔑 Keywords OFF';
+  const msgPrev = escapeHtml((s.message && (s.message.text || s.message.caption || s.message.msg_type)) || '');
+  const stateCount = isGlobal ? `Targets: ${s.target_count ?? (s.states || []).length}` : (s.state && s.state.last_error ? `⚠️ ${escapeHtml(s.state.last_error)}` : '');
+  const payloadEnc = encodeURIComponent(JSON.stringify(s));
+  return `<div class="sched-card">
+    <div class="sched-card-top">
+      <div><strong>${escapeHtml(s.name)}</strong> <span class="user-id">[${escapeHtml(s.schedule_id)}]</span></div>
+      ${pill}
+    </div>
+    <div class="sched-meta">
+      <span>${durDesc}</span>
+      <span>${kwDesc}</span>
+      <span>${s.auto_reply ? '↩️ Reply ON' : '💬 Normal'}</span>
+      <span>${s.delete_previous ? '🗑️ DelPrev ON' : '📌 Keep Prev'}</span>
+    </div>
+    <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">${msgPrev.slice(0, 120)} ${stateCount ? ' • ' + stateCount : ''}</div>
+    <div class="actions-wrap">
+      <button class="btn btn-secondary" onclick="editScheduleFromCard('${payloadEnc}')">✏️ Edit</button>
+      ${s.active
+        ? `<button class="btn btn-secondary" onclick="toggleScheduleActive('${s.schedule_id}', false)">⏸️ Pause</button>`
+        : `<button class="btn btn-success" onclick="toggleScheduleActive('${s.schedule_id}', true)">▶️ Resume</button>`}
+      <button class="btn btn-secondary" onclick="testScheduleNow('${s.schedule_id}')">🚀 Test Send</button>
+      <button class="btn btn-danger" onclick="deleteScheduleById('${s.schedule_id}')">🗑️</button>
+    </div>
+  </div>`;
+}
+
+async function loadMonitorData() {
+  try {
+    const [stRes, logRes] = await Promise.all([apiFetch('/api/scheduler/stats'), apiFetch('/api/scheduler/logs')]);
+    const st = stRes.stats || {};
+    const kpis = [
+      ['Total Schedules', st.total_schedules || 0],
+      ['Active', st.active_schedules || 0],
+      ['Paused', st.paused_schedules || 0],
+      ['Global', st.global_schedules || 0],
+      ['Local', st.local_schedules || 0],
+      ['Sent OK', st.messages_sent || 0],
+      ['Failed', st.failed_executions || 0],
+      ['Duration Runs', st.duration_triggers || 0],
+      ['Keyword Runs', st.keyword_triggers || 0],
+    ];
+    document.getElementById('sched-kpi-grid').innerHTML = kpis.map(([k, v]) =>
+      `<div class="kpi-box"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div></div>`
+    ).join('');
+    const logs = logRes.logs || [];
+    const body = document.getElementById('sched-logs-body');
+    if (!logs.length) { body.innerHTML = '<tr><td colspan="7" class="empty-msg">No execution logs recorded yet.</td></tr>'; return; }
+    body.innerHTML = logs.map(l => `<tr>
+      <td style="font-size:11px;">${escapeHtml(String(l.executed_at || '').replace('T', ' ').slice(0, 19))}</td>
+      <td><code>${escapeHtml(l.schedule_id)}</code></td>
+      <td><code>${l.chat_id}</code></td>
+      <td>${escapeHtml(l.trigger_type)}</td>
+      <td>${l.result === 'success' ? '<span class="pill-ok">OK</span>' : '<span class="pill-err">' + escapeHtml(l.result) + '</span>'}</td>
+      <td>${escapeHtml((l.message_ids || []).join(', ') || '-')}</td>
+      <td style="color:#ff7b78;font-size:11px;">${escapeHtml(l.error || '')}</td>
+    </tr>`).join('');
+  } catch (e) { showToast(e.message, true); }
+}
+
+function openNewScheduleForm() {
+  resetComposer();
+  if (schedSubTab === 'groups' && selectedGroupId) {
+    document.getElementById('sc-scope').value = 'GROUP';
+    document.getElementById('sc-chat-id').value = String(selectedGroupId);
+    onScopeChanged();
+  }
+}
+
+function resetComposer() {
+  editingScheduleId = null;
+  document.getElementById('composer-title').textContent = '➕ Schedule Composer';
+  document.getElementById('sc-name').value = '';
+  document.getElementById('sc-scope').value = schedSubTab === 'groups' ? 'GROUP' : 'GLOBAL';
+  document.getElementById('sc-apply-mode').value = 'all';
+  document.getElementById('sc-apply-new').value = 'true';
+  document.getElementById('sc-included').value = '';
+  document.getElementById('sc-excluded').value = '';
+  document.getElementById('sc-chat-id').value = selectedGroupId ? String(selectedGroupId) : '';
+  document.getElementById('sc-active').checked = true;
+  document.getElementById('sc-del-prev').checked = false;
+  document.getElementById('sc-auto-reply').checked = false;
+  document.getElementById('sc-dur-on').checked = true;
+  document.getElementById('sc-dur-mode').value = 'FIXED';
+  document.getElementById('sc-fixed-sec').value = 60;
+  document.getElementById('sc-min-sec').value = 10;
+  document.getElementById('sc-max-sec').value = 120;
+  document.getElementById('sc-kw-on').checked = false;
+  document.getElementById('sc-kw-mode').value = 'contains';
+  document.getElementById('sc-keywords').value = '';
+  document.getElementById('sc-kw-cool').value = 5;
+  document.getElementById('sc-msg-type').value = 'text';
+  document.getElementById('sc-media-fid').value = '';
+  document.getElementById('sc-media-url').value = '';
+  document.getElementById('sc-text').value = '';
+  builderRows = [[]];
+  albumItems = [];
+  onScopeChanged();
+  toggleDurInputs();
+  onMsgTypeChange();
+  renderButtonBuilder();
+  renderAlbumItems();
+  updateComposerPreview();
+}
+
+function editScheduleFromCard(encoded) {
+  const s = JSON.parse(decodeURIComponent(encoded));
+  editingScheduleId = s.schedule_id;
+  document.getElementById('composer-title').textContent = `✏️ Editing: ${s.name}`;
+  document.getElementById('sc-name').value = s.name || '';
+  document.getElementById('sc-scope').value = s.scope || 'GLOBAL';
+  document.getElementById('sc-apply-mode').value = s.apply_mode || 'all';
+  document.getElementById('sc-apply-new').value = s.apply_to_new_groups !== false ? 'true' : 'false';
+  document.getElementById('sc-included').value = (s.included_chat_ids || []).join(', ');
+  document.getElementById('sc-excluded').value = (s.excluded_chat_ids || []).join(', ');
+  document.getElementById('sc-chat-id').value = s.chat_id ? String(s.chat_id) : '';
+  document.getElementById('sc-active').checked = !!s.active;
+  document.getElementById('sc-del-prev').checked = !!s.delete_previous;
+  document.getElementById('sc-auto-reply').checked = !!s.auto_reply;
+  document.getElementById('sc-dur-on').checked = !!s.duration_enabled;
+  document.getElementById('sc-dur-mode').value = s.duration_mode || 'FIXED';
+  document.getElementById('sc-fixed-sec').value = s.fixed_seconds || 60;
+  document.getElementById('sc-min-sec').value = s.min_seconds || 10;
+  document.getElementById('sc-max-sec').value = s.max_seconds || 120;
+  document.getElementById('sc-kw-on').checked = !!s.keywords_enabled;
+  document.getElementById('sc-kw-mode').value = s.keyword_match_mode || 'contains';
+  document.getElementById('sc-keywords').value = (s.keywords || []).join(', ');
+  document.getElementById('sc-kw-cool').value = s.keyword_cooldown_sec ?? 5;
+  const m = s.message || {};
+  document.getElementById('sc-msg-type').value = m.msg_type || 'text';
+  document.getElementById('sc-media-fid').value = m.media_file_id || '';
+  document.getElementById('sc-media-url').value = m.media_url || '';
+  document.getElementById('sc-text').value = (m.msg_type === 'text' ? m.text : m.caption) || '';
+  builderRows = (m.buttons && m.buttons.length) ? JSON.parse(JSON.stringify(m.buttons)) : [[]];
+  albumItems = JSON.parse(JSON.stringify(m.media_items || []));
+  onScopeChanged();
+  toggleDurInputs();
+  onMsgTypeChange();
+  renderButtonBuilder();
+  renderAlbumItems();
+  updateComposerPreview();
+}
+
+function onScopeChanged() {
+  const isGlobal = document.getElementById('sc-scope').value === 'GLOBAL';
+  document.getElementById('sc-global-targets').classList.toggle('hidden', !isGlobal);
+  document.getElementById('sc-local-group-wrap').classList.toggle('hidden', isGlobal);
+}
+
+function toggleDurInputs() {
+  const isRand = document.getElementById('sc-dur-mode').value === 'RANDOM';
+  document.getElementById('sc-dur-fixed-wrap').classList.toggle('hidden', isRand);
+  document.getElementById('sc-dur-rand-wrap').classList.toggle('hidden', !isRand);
+}
+
+function onMsgTypeChange() {
+  const t = document.getElementById('sc-msg-type').value;
+  document.getElementById('sc-media-fields').classList.toggle('hidden', t === 'text');
+  document.getElementById('sc-album-wrap').classList.toggle('hidden', t !== 'media_group');
+  document.getElementById('sc-text-lbl').textContent = t === 'text' ? 'Message Text (HTML Supported)' : 'Media Caption (HTML Supported)';
+}
+
+function insertScTag(tag) {
+  const ta = document.getElementById('sc-text');
+  const start = ta.selectionStart, end = ta.selectionEnd;
+  const sel = ta.value.substring(start, end) || 'text';
+  ta.value = ta.value.substring(0, start) + `<${tag}>${sel}</${tag}>` + ta.value.substring(end);
+  updateComposerPreview();
+}
+
+function insertScLink() {
+  const url = prompt('Enter URL (https://... or tg://...):');
+  if (!url) return;
+  const ta = document.getElementById('sc-text');
+  const start = ta.selectionStart, end = ta.selectionEnd;
+  const sel = ta.value.substring(start, end) || 'Click Here';
+  ta.value = ta.value.substring(0, start) + `<a href="${url}">${sel}</a>` + ta.value.substring(end);
+  updateComposerPreview();
+}
+
+function addButtonRow() {
+  builderRows.push([]);
+  document.getElementById('btn-row-idx').value = builderRows.length - 1;
+  renderButtonBuilder();
+}
+
+function addBuilderButton() {
+  const title = document.getElementById('btn-title').value.trim();
+  const url = document.getElementById('btn-url').value.trim();
+  const style = document.getElementById('btn-style').value;
+  const rIdx = Math.max(0, parseInt(document.getElementById('btn-row-idx').value || '0', 10));
+  if (!title || !url) { showToast('Enter both button title and URL.', true); return; }
+  while (builderRows.length <= rIdx) builderRows.push([]);
+  builderRows[rIdx].push({ text: title, url, style, row: rIdx, col: builderRows[rIdx].length });
+  document.getElementById('btn-title').value = '';
+  document.getElementById('btn-url').value = '';
+  renderButtonBuilder();
+  updateComposerPreview();
+}
+
+function removeBuilderButton(r, c) {
+  builderRows[r].splice(c, 1);
+  builderRows = builderRows.filter((row, idx) => row.length > 0 || idx === 0);
+  renderButtonBuilder();
+  updateComposerPreview();
+}
+
+function renderButtonBuilder() {
+  const wrap = document.getElementById('btn-builder-rows');
+  wrap.innerHTML = builderRows.map((row, rIdx) => `
+    <div class="btn-builder-row" ondragover="event.preventDefault()" ondrop="dropBtnOnRow(event, ${rIdx})">
+      <div style="font-size:11px;color:var(--text-secondary);margin-bottom:4px;">Row ${rIdx + 1}</div>
+      ${row.length ? row.map((b, cIdx) => `
+        <span class="btn-chip style-${escapeHtml(b.style || 'default')}" draggable="true"
+              ondragstart="dragBtnPos={r:${rIdx},c:${cIdx}}"
+              ondragover="event.preventDefault()"
+              ondrop="dropBtnOnBtn(event, ${rIdx}, ${cIdx})">
+          ${escapeHtml(b.text)}
+          <span onclick="removeBuilderButton(${rIdx},${cIdx})" style="cursor:pointer;color:#ff7b78;font-weight:700;">×</span>
+        </span>
+      `).join('') : '<span style="font-size:11px;color:#5b6d80;">Empty row (drop buttons here)</span>'}
+    </div>
+  `).join('');
+}
+
+function dropBtnOnRow(ev, targetRow) {
+  ev.preventDefault();
+  if (!dragBtnPos) return;
+  const item = builderRows[dragBtnPos.r].splice(dragBtnPos.c, 1)[0];
+  if (item) builderRows[targetRow].push(item);
+  dragBtnPos = null;
+  renderButtonBuilder();
+  updateComposerPreview();
+}
+
+function dropBtnOnBtn(ev, targetRow, targetCol) {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (!dragBtnPos) return;
+  const item = builderRows[dragBtnPos.r].splice(dragBtnPos.c, 1)[0];
+  if (item) builderRows[targetRow].splice(targetCol, 0, item);
+  dragBtnPos = null;
+  renderButtonBuilder();
+  updateComposerPreview();
+}
+
+function addCurrentMediaToAlbum() {
+  const fid = document.getElementById('sc-media-fid').value.trim();
+  const url = document.getElementById('sc-media-url').value.trim();
+  if (!fid && !url) { showToast('Upload a file or enter a Media URL first.', true); return; }
+  albumItems.push({ type: 'photo', file_id: fid || null, url: url || null, caption: '' });
+  document.getElementById('sc-media-fid').value = '';
+  document.getElementById('sc-media-url').value = '';
+  renderAlbumItems();
+  updateComposerPreview();
+}
+
+function renderAlbumItems() {
+  const el = document.getElementById('sc-album-list');
+  el.innerHTML = albumItems.map((it, i) => `
+    <div style="font-size:11px;margin:4px 0;display:flex;justify-content:space-between;background:#0e1621;padding:5px 8px;border-radius:6px;">
+      <span>#${i + 1} ${it.type} (${escapeHtml((it.file_id || it.url || '').slice(0, 28))}...)</span>
+      <span style="cursor:pointer;color:#ff7b78" onclick="albumItems.splice(${i},1);renderAlbumItems();updateComposerPreview();">Remove</span>
+    </div>
+  `).join('');
+}
+
+async function uploadSchedulerMedia() {
+  const inp = document.getElementById('sc-media-file');
+  if (!inp.files || !inp.files[0]) return;
+  const mType = document.getElementById('sc-msg-type').value;
+  const fd = new FormData();
+  fd.append('media_type', mType === 'media_group' ? 'photo' : mType);
+  fd.append('file', inp.files[0]);
+  try {
+    showToast('Uploading media to private Telegram staging channel...');
+    const res = await apiFetch('/api/scheduler/upload-media', { method: 'POST', body: fd });
+    document.getElementById('sc-media-fid').value = res.file_id;
+    showToast('Uploaded! Telegram file_id cached for reuse.');
+    updateComposerPreview();
+  } catch (e) {
+    showToast('Upload failed: ' + e.message, true);
+  }
+}
+
+function sanitizeTelegramPreviewHtml(raw) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(String(raw || ''), 'text/html');
+  const allowed = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'INS', 'S', 'STRIKE', 'DEL', 'CODE', 'PRE', 'BLOCKQUOTE', 'TG-SPOILER', 'A', 'BR']);
+  function walk(node) {
+    if (node.nodeType === Node.TEXT_NODE) return escapeHtml(node.textContent || '');
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = node.tagName.toUpperCase();
+    const inner = Array.from(node.childNodes).map(walk).join('');
+    if (!allowed.has(tag)) return inner;
+    if (tag === 'BR') return '<br>';
+    if (tag === 'A') {
+      const href = (node.getAttribute('href') || '').trim();
+      if (/^(https?:\/\/|tg:\/\/)/i.test(href)) {
+        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${inner}</a>`;
+      }
+      return inner;
+    }
+    const low = tag.toLowerCase();
+    return `<${low}>${inner}</${low}>`;
+  }
+  return Array.from(doc.body.childNodes).map(walk).join('').replace(/\n/g, '<br>');
+}
+
+function updateComposerPreview() {
+  const t = document.getElementById('sc-msg-type').value;
+  const txt = document.getElementById('sc-text').value;
+  const fid = document.getElementById('sc-media-fid').value.trim();
+  const url = document.getElementById('sc-media-url').value.trim();
+  const mediaBox = document.getElementById('preview-media');
+  if (t === 'text') {
+    mediaBox.classList.add('hidden');
+  } else {
+    mediaBox.classList.remove('hidden');
+    mediaBox.textContent = t === 'media_group'
+      ? `🖼️ Album Preview (${albumItems.length} item(s))`
+      : `📎 ${t.toUpperCase()} Attachment ${fid ? '(Cached file_id)' : (url ? '(URL)' : '(No media selected)')}`;
+  }
+  document.getElementById('preview-text').innerHTML = txt ? sanitizeTelegramPreviewHtml(txt) : '<i style="color:var(--text-secondary)">Message text / caption preview...</i>';
+  const kbEl = document.getElementById('preview-kb');
+  kbEl.innerHTML = builderRows.filter(r => r.length > 0).map(r => `
+    <div class="tg-kb-row">${r.map(b => `<a class="tg-kb-btn style-${escapeHtml(b.style || 'default')}" href="${escapeHtml(b.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(b.text)} ↗</a>`).join('')}</div>
+  `).join('');
+}
+
+async function saveComposerSchedule() {
+  const name = document.getElementById('sc-name').value.trim();
+  const scope = document.getElementById('sc-scope').value;
+  const cid = scope === 'GROUP' ? parseInt(document.getElementById('sc-chat-id').value.trim() || '0', 10) : null;
+  if (!name) { showToast('Schedule name is required.', true); return; }
+  if (scope === 'GROUP' && (!cid || cid >= 0)) { showToast('Enter a valid negative group chat_id.', true); return; }
+
+  const mType = document.getElementById('sc-msg-type').value;
+  const txtVal = document.getElementById('sc-text').value;
+  const cleanRows = builderRows.filter(r => r.length > 0).map((r, ri) =>
+    r.map((b, ci) => ({ text: b.text, url: b.url, style: b.style || 'default', row: ri, col: ci }))
+  );
+
+  const payload = {
+    name,
+    scope,
+    chat_id: cid,
+    apply_mode: document.getElementById('sc-apply-mode').value,
+    apply_to_new_groups: document.getElementById('sc-apply-new').value === 'true',
+    included_chat_ids: document.getElementById('sc-included').value.split(',').map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n) && n < 0),
+    excluded_chat_ids: document.getElementById('sc-excluded').value.split(',').map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n) && n < 0),
+    active: document.getElementById('sc-active').checked,
+    delete_previous: document.getElementById('sc-del-prev').checked,
+    auto_reply: document.getElementById('sc-auto-reply').checked,
+    duration_enabled: document.getElementById('sc-dur-on').checked,
+    duration_mode: document.getElementById('sc-dur-mode').value,
+    fixed_seconds: parseInt(document.getElementById('sc-fixed-sec').value || '60', 10),
+    min_seconds: parseInt(document.getElementById('sc-min-sec').value || '10', 10),
+    max_seconds: parseInt(document.getElementById('sc-max-sec').value || '120', 10),
+    keywords_enabled: document.getElementById('sc-kw-on').checked,
+    keyword_match_mode: document.getElementById('sc-kw-mode').value,
+    keywords: document.getElementById('sc-keywords').value,
+    keyword_cooldown_sec: parseInt(document.getElementById('sc-kw-cool').value || '5', 10),
+    message: {
+      msg_type: mType,
+      text: mType === 'text' ? txtVal : '',
+      caption: mType !== 'text' ? txtVal : '',
+      media_file_id: document.getElementById('sc-media-fid').value.trim() || null,
+      media_url: document.getElementById('sc-media-url').value.trim() || null,
+      media_items: albumItems,
+      buttons: cleanRows,
+      separate_buttons_for_album: true,
+    }
+  };
+
+  try {
+    if (editingScheduleId) {
+      await apiFetch(`/api/scheduler/schedules/${editingScheduleId}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      showToast('Schedule updated and synchronized!');
+    } else {
+      await apiFetch('/api/scheduler/schedules', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      showToast('Schedule created & activated!');
+    }
+    resetComposer();
+    refreshSchedulerAll();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+async function toggleScheduleActive(sid, active) {
+  try {
+    await apiFetch(`/api/scheduler/schedules/${sid}/${active ? 'resume' : 'pause'}`, { method: 'POST' });
+    showToast(active ? 'Schedule resumed.' : 'Schedule paused.');
+    refreshSchedulerAll();
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function testScheduleNow(sid) {
+  try {
+    const body = (schedSubTab === 'groups' && selectedGroupId) ? { chat_id: selectedGroupId } : {};
+    await apiFetch(`/api/scheduler/schedules/${sid}/test`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    showToast('Test scheduled message sent!');
+    loadMonitorData();
+  } catch (e) { showToast('Test failed: ' + e.message, true); }
+}
+
+async function deleteScheduleById(sid) {
+  if (!confirm(`Delete schedule ${sid} permanently?`)) return;
+  try {
+    await apiFetch(`/api/scheduler/schedules/${sid}`, { method: 'DELETE' });
+    showToast('Schedule deleted.');
+    refreshSchedulerAll();
+  } catch (e) { showToast(e.message, true); }
+}
+
+// === EXISTING MEMBERS & BROADCAST LOGIC (PRESERVED) ===
 async function fetchMembers() {
   const statusEl = document.getElementById('stat-status');
   try {
     const res = await fetch(getApiBaseUrl() + '/api/members');
-    if (!res.ok) {
-      const errTxt = await res.text();
-      throw new Error(`Server returned HTTP ${res.status}: ${errTxt.slice(0, 80)}`);
-    }
+    if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
     const data = await res.json();
-    if (data.status === 'error') {
-      throw new Error(data.message || 'Backend returned error');
-    }
+    if (data.status === 'error') throw new Error(data.message || 'Backend returned error');
     allMembers = data.members || [];
     document.getElementById('stat-total').textContent = allMembers.length;
     statusEl.textContent = 'ONLINE';
     statusEl.style.color = 'var(--success)';
-
     const groupsSet = new Set();
     allMembers.forEach(m => (m.chat_titles || []).forEach(t => groupsSet.add(t)));
     document.getElementById('stat-groups').textContent = groupsSet.size;
-
     const groupFilter = document.getElementById('group-filter');
     const curVal = groupFilter.value;
     groupFilter.innerHTML = '<option value="">All Groups</option>';
     groupsSet.forEach(g => {
       const opt = document.createElement('option');
-      opt.value = g;
-      opt.textContent = g;
-      groupFilter.appendChild(opt);
+      opt.value = g; opt.textContent = g; groupFilter.appendChild(opt);
     });
     groupFilter.value = curVal;
-
     filterTable();
   } catch (e) {
     statusEl.textContent = 'DISCONNECTED';
     statusEl.style.color = 'var(--danger)';
-    showToast('Failed to connect to backend: ' + e.message, true);
   }
 }
 
 function filterTable() {
   const query = document.getElementById('search-input').value.trim().toLowerCase();
   const group = document.getElementById('group-filter').value;
-
   filteredMembers = allMembers.filter(m => {
-    const matchQuery = !query ||
-      (m.full_name && m.full_name.toLowerCase().includes(query)) ||
-      (m.username && m.username.toLowerCase().includes(query)) ||
-      String(m.user_id).includes(query);
-
+    const matchQuery = !query || (m.full_name && m.full_name.toLowerCase().includes(query)) || (m.username && m.username.toLowerCase().includes(query)) || String(m.user_id).includes(query);
     const matchGroup = !group || (m.chat_titles && m.chat_titles.includes(group));
     return matchQuery && matchGroup;
   });
-
   renderTable();
   updateTargetMode();
 }
 
 function renderTable() {
   const tbody = document.getElementById('members-table-body');
-  if (!filteredMembers.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="empty-msg">No accepted members found.</td></tr>';
-    return;
-  }
-
+  if (!filteredMembers.length) { tbody.innerHTML = '<tr><td colspan="6" class="empty-msg">No accepted members found.</td></tr>'; return; }
   tbody.innerHTML = filteredMembers.map(m => {
     const isChecked = selectedUserIds.has(m.user_id);
     const initials = (m.first_name ? m.first_name.charAt(0) : 'U').toUpperCase();
     const uname = m.username ? ('@' + m.username) : '<span style="color:var(--text-secondary)">-</span>';
     const groups = (m.chat_titles || []).map(g => `<span class="group-pill">${escapeHtml(g)}</span>`).join('') || '<span style="color:var(--text-secondary)">None</span>';
     const dateStr = m.last_accepted_at ? new Date(m.last_accepted_at).toLocaleString() : '-';
-
     return `<tr>
       <td><input type="checkbox" data-uid="${m.user_id}" ${isChecked ? 'checked' : ''} onchange="toggleSelectUser(${m.user_id}, this.checked)"></td>
-      <td>
-        <div class="user-cell">
-          <div class="avatar">${initials}</div>
-          <div>
-            <div class="user-name">${escapeHtml(m.full_name || 'User ' + m.user_id)}</div>
-            <div class="user-id">${m.user_id}</div>
-          </div>
-        </div>
-      </td>
+      <td><div class="user-cell"><div class="avatar">${initials}</div><div><div class="user-name">${escapeHtml(m.full_name || 'User ' + m.user_id)}</div><div class="user-id">${m.user_id}</div></div></div></td>
       <td>${uname}</td>
       <td>${groups}</td>
       <td style="color:var(--text-secondary);font-size:12px;">${dateStr}</td>
@@ -291,138 +1136,70 @@ function renderTable() {
 }
 
 function toggleSelectUser(userId, checked) {
-  if (checked) {
-    selectedUserIds.add(userId);
-  } else {
-    selectedUserIds.delete(userId);
-  }
+  if (checked) selectedUserIds.add(userId); else selectedUserIds.delete(userId);
   updateSelectedBadge();
 }
-
 function selectAllFiltered(state) {
-  filteredMembers.forEach(m => {
-    if (state) selectedUserIds.add(m.user_id);
-    else selectedUserIds.delete(m.user_id);
-  });
+  filteredMembers.forEach(m => { if (state) selectedUserIds.add(m.user_id); else selectedUserIds.delete(m.user_id); });
   document.getElementById('master-checkbox').checked = state;
-  renderTable();
-  updateSelectedBadge();
+  renderTable(); updateSelectedBadge();
 }
-
-function toggleMasterCheckbox(masterEl) {
-  selectAllFiltered(masterEl.checked);
-}
-
+function toggleMasterCheckbox(masterEl) { selectAllFiltered(masterEl.checked); }
 function updateSelectedBadge() {
-  const count = selectedUserIds.size;
-  document.getElementById('selected-badge').textContent = `${count} Selected`;
+  document.getElementById('selected-badge').textContent = `${selectedUserIds.size} Selected`;
   updateTargetMode();
 }
-
 function updateTargetMode() {
   const mode = document.getElementById('target-mode').value;
   const btn = document.getElementById('send-btn');
-  const count = selectedUserIds.size;
-  if (mode === 'selected') {
-    btn.textContent = `🚀 Send Broadcast to Selected (${count})`;
-  } else if (mode === 'filtered') {
-    btn.textContent = `🚀 Send Broadcast to Filtered (${filteredMembers.length})`;
-  } else {
-    btn.textContent = `🚀 Send Broadcast to All (${allMembers.length})`;
-  }
+  if (mode === 'selected') btn.textContent = `🚀 Send Broadcast to Selected (${selectedUserIds.size})`;
+  else if (mode === 'filtered') btn.textContent = `🚀 Send Broadcast to Filtered (${filteredMembers.length})`;
+  else btn.textContent = `🚀 Send Broadcast to All (${allMembers.length})`;
 }
-
 function insertTag(tag) {
   const ta = document.getElementById('broadcast-msg');
-  const start = ta.selectionStart;
-  const end = ta.selectionEnd;
+  const start = ta.selectionStart, end = ta.selectionEnd;
   const sel = ta.value.substring(start, end);
-  const rep = `<${tag}>${sel || 'text'}</${tag}>`;
-  ta.value = ta.value.substring(0, start) + rep + ta.value.substring(end);
+  ta.value = ta.value.substring(0, start) + `<${tag}>${sel || 'text'}</${tag}>` + ta.value.substring(end);
   ta.focus();
 }
-
 function insertLink() {
   const url = prompt('Enter link URL (e.g. https://t.me/...):');
   if (!url) return;
   const ta = document.getElementById('broadcast-msg');
-  const start = ta.selectionStart;
-  const end = ta.selectionEnd;
+  const start = ta.selectionStart, end = ta.selectionEnd;
   const sel = ta.value.substring(start, end) || 'Click Here';
-  const rep = `<a href="${url}">${sel}</a>`;
-  ta.value = ta.value.substring(0, start) + rep + ta.value.substring(end);
+  ta.value = ta.value.substring(0, start) + `<a href="${url}">${sel}</a>` + ta.value.substring(end);
   ta.focus();
 }
-
 async function submitBroadcast() {
   const msg = document.getElementById('broadcast-msg').value.trim();
-  if (!msg) {
-    alert('Please enter a broadcast message content.');
-    return;
-  }
-
+  if (!msg) { alert('Please enter a broadcast message content.'); return; }
   const mode = document.getElementById('target-mode').value;
-  let targetUids = [];
-  let sendAll = false;
-
+  let targetUids = [], sendAll = false;
   if (mode === 'selected') {
     targetUids = Array.from(selectedUserIds);
-    if (!targetUids.length) {
-      alert('Please select at least one member to message.');
-      return;
-    }
+    if (!targetUids.length) { alert('Please select at least one member to message.'); return; }
   } else if (mode === 'filtered') {
     targetUids = filteredMembers.map(m => m.user_id);
-    if (!targetUids.length) {
-      alert('No members in current filter.');
-      return;
-    }
-  } else {
-    sendAll = true;
-  }
-
+    if (!targetUids.length) { alert('No members in current filter.'); return; }
+  } else { sendAll = true; }
   const recipientCount = sendAll ? allMembers.length : targetUids.length;
-  if (!confirm(`Confirm dispatching broadcast to ${recipientCount} accepted member(s)?`)) {
-    return;
-  }
-
-  const pBox = document.getElementById('progress-box');
-  const pStatus = document.getElementById('progress-status');
-  const pFill = document.getElementById('progress-bar-fill');
-  const btn = document.getElementById('send-btn');
-
-  btn.disabled = true;
-  pBox.style.display = 'block';
-  pStatus.textContent = 'Scheduling throttled broadcast...';
-  pFill.style.width = '25%';
-
+  if (!confirm(`Confirm dispatching broadcast to ${recipientCount} accepted member(s)?`)) return;
+  const pBox = document.getElementById('progress-box'), pStatus = document.getElementById('progress-status'), pFill = document.getElementById('progress-bar-fill'), btn = document.getElementById('send-btn');
+  btn.disabled = true; pBox.style.display = 'block'; pStatus.textContent = 'Scheduling throttled broadcast...'; pFill.style.width = '25%';
   try {
     const res = await fetch(getApiBaseUrl() + '/api/broadcast', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        all: sendAll,
-        user_ids: targetUids,
-        message: msg
-      })
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: sendAll, user_ids: targetUids, message: msg })
     });
     const resp = await res.json();
     if (resp.status === 'ok') {
-      pFill.style.width = '100%';
-      pStatus.textContent = `Broadcast running in background for ${resp.recipient_count} members!`;
+      pFill.style.width = '100%'; pStatus.textContent = `Broadcast running in background for ${resp.recipient_count} members!`;
       showToast(`Broadcast queued successfully! (${resp.recipient_count} recipients)`);
-      setTimeout(() => {
-        pBox.style.display = 'none';
-        btn.disabled = false;
-      }, 4000);
-    } else {
-      throw new Error(resp.message || 'Broadcast failed.');
-    }
-  } catch (err) {
-    pBox.style.display = 'none';
-    btn.disabled = false;
-    alert('Broadcast Error: ' + err.message);
-  }
+      setTimeout(() => { pBox.style.display = 'none'; btn.disabled = false; }, 4000);
+    } else throw new Error(resp.message || 'Broadcast failed.');
+  } catch (err) { pBox.style.display = 'none'; btn.disabled = false; alert('Broadcast Error: ' + err.message); }
 }
 
 function showToast(msg, isError = false) {
@@ -432,11 +1209,9 @@ function showToast(msg, isError = false) {
   t.style.display = 'block';
   setTimeout(() => { t.style.display = 'none'; }, 3500);
 }
-
 function escapeHtml(str) {
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-
 window.addEventListener('DOMContentLoaded', fetchMembers);
 </script>
 </body>

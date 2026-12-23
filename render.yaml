@@ -23,6 +23,18 @@ services:
         sync: false # Set MongoDB Atlas connection string
       - key: MONGO_DB_NAME
         value: telegram_admin_bot
+      - key: DASHBOARD_ADMIN_SECRET
+        sync: false # Secret password required to log into the Global/Group Message Scheduler dashboard
+      - key: SCHEDULER_MEDIA_STAGE_CHAT_ID
+        sync: false # Dedicated private Telegram channel/group ID used to extract file_ids for dashboard uploads
+      - key: SCHEDULER_MIN_INTERVAL_SEC
+        value: "5"
+      - key: SCHEDULER_MAX_CONCURRENCY
+        value: "5"
+      - key: SCHEDULER_GLOBAL_RATE_PER_SEC
+        value: "25"
+      - key: SCHEDULER_GROUP_RATE_PER_MIN
+        value: "18"
       - key: PORT
         value: "10000"
       - key: SERVICE_NAME

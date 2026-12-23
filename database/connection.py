@@ -160,6 +160,35 @@ class MongoDBManager:
                 name="idx_authorized_admins_chat_user_unique"
             )
 
+            # 9. Advanced Message Scheduler (Schedules, Per-Group States, TTL Execution Logs)
+            await cls._db.message_schedules.create_index(
+                [("schedule_id", pymongo.ASCENDING)],
+                unique=True,
+                name="idx_msg_schedules_id_unique"
+            )
+            await cls._db.message_schedules.create_index(
+                [("scope", pymongo.ASCENDING), ("chat_id", pymongo.ASCENDING), ("active", pymongo.ASCENDING)],
+                name="idx_msg_schedules_scope_chat_active"
+            )
+            await cls._db.schedule_states.create_index(
+                [("schedule_id", pymongo.ASCENDING), ("chat_id", pymongo.ASCENDING)],
+                unique=True,
+                name="idx_sched_states_sched_chat_unique"
+            )
+            await cls._db.schedule_states.create_index(
+                [("status", pymongo.ASCENDING), ("next_execution_at", pymongo.ASCENDING)],
+                name="idx_sched_states_status_next"
+            )
+            await cls._db.schedule_logs.create_index(
+                [("schedule_id", pymongo.ASCENDING), ("chat_id", pymongo.ASCENDING), ("executed_at", pymongo.DESCENDING)],
+                name="idx_sched_logs_sched_chat_time"
+            )
+            await cls._db.schedule_logs.create_index(
+                [("executed_at", pymongo.ASCENDING)],
+                expireAfterSeconds=2592000,
+                name="idx_sched_logs_ttl_30d"
+            )
+
             print("[DATABASE] Production database indexes successfully provisioned.")
         except Exception as e:
             print(f"[DATABASE] Index creation notice: {e}")

@@ -27,7 +27,8 @@ except Exception:
 os.environ["PYTHONUNBUFFERED"] = "1"
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone, date
-from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 # ==============================================================================
 # SPEED OPTIMIZATION STACK: HIGH-PERFORMANCE EVENT LOOP
@@ -94,6 +95,15 @@ from profile_checks import (
     is_timed_punishment,
     normalize_punishment_action,
     resolve_combined_profile_punishment,
+)
+from message_scheduler import MessageSchedulerEngine
+from message_scheduler.api import register_scheduler_routes
+from message_scheduler.tg_ui import (
+    SCHED_DRAFTS,
+    format_schedmenu_text,
+    generate_schedmenu_keyboard,
+    handle_scheduler_callback,
+    handle_scheduler_dm_input,
 )
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
@@ -908,6 +918,69 @@ PROFILE_INSPECTOR = ProfileInspectionService(
     max_cache_entries=5000,
     max_concurrency=5,
 )
+
+MESSAGE_SCHEDULER = MessageSchedulerEngine(
+    bot_provider=lambda: GLOBAL_BOT,
+    eligible_groups_provider=lambda: [cid for cid in CHAT_SETTINGS.keys() if cid < 0],
+)
+
+
+async def check_can_manage_local_scheduler(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    sender_chat_id: Optional[int] = None,
+    is_dm: bool = False,
+) -> bool:
+    """
+    Permission enforcement for Telegram local schedule management:
+    - Owner: YES (own group)
+    - Authorized Group Admin (/addadmin / excepted_admins with active tg_admin): YES (own group)
+    - Anonymous Admin (unverifiable personal identity): NO
+    - Regular Member / Unauthorized Admin: NO
+    """
+    if not chat_id or not user_id or int(user_id) in (1087968824, 777000):
+        return False
+    if sender_chat_id is not None and int(sender_chat_id) == int(chat_id):
+        return False
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id=None, is_dm=is_dm):
+        return False
+    role, _, is_anon = await AUTH_SERVICE.get_telegram_role(bot, chat_id, user_id, is_dm=is_dm)
+    if is_anon or role == "anon_admin":
+        return False
+    return role in ("owner", "tg_admin")
+
+
+async def get_scheduler_groups_snapshot(bot: Optional[Bot]) -> List[Dict[str, Any]]:
+    """Builds searchable metadata of connected groups for the scheduler dashboard."""
+    known_cids = await _discover_known_group_ids()
+    groups: List[Dict[str, Any]] = []
+    for cid in sorted(known_cids):
+        title = CHAT_TITLES.get(cid) or f"Group {cid}"
+        bot_status = "Connected"
+        if bot is not None:
+            if cid not in CHAT_TITLES:
+                title = await get_cached_chat_title(bot, cid)
+            try:
+                bid = getattr(bot, "id", None) or BOT_IDENTITY.get("id")
+                if bid:
+                    bm = await bot.get_chat_member(chat_id=cid, user_id=int(bid))
+                    if isinstance(bm, ChatMemberAdministrator):
+                        can_send = getattr(bm, "can_post_messages", True)
+                        can_del = getattr(bm, "can_delete_messages", False)
+                        bot_status = f"Admin (Del: {'Yes' if can_del else 'No'})"
+                    elif isinstance(bm, ChatMemberOwner):
+                        bot_status = "Owner"
+                    else:
+                        bot_status = "Member (Limited)"
+            except Exception:
+                bot_status = "Cached"
+        groups.append({
+            "chat_id": int(cid),
+            "chat_title": title,
+            "bot_status": bot_status,
+        })
+    return groups
 
 
 _UNIT_MULTIPLIERS: Dict[str, Tuple[int, str]] = {
@@ -1942,6 +2015,7 @@ async def handle_my_chat_member(event: types.ChatMemberUpdated, bot: Bot) -> Non
     CHAT_TITLES[chat_id] = title
     settings = await ensure_chat_settings_loaded(chat_id)
     DatabaseService.save_settings_background(chat_id, title, settings)
+    MESSAGE_SCHEDULER.on_new_group_connected(chat_id)
 
 
 @router.chat_member()
@@ -2682,6 +2756,9 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
     # 7F. Member Profile Checks (Bio Links & Connected Channel)
     if await verify_member_profile_on_message(message, bot):
         return
+
+    # 7G. Message Scheduler Keyword Matching & Latest User Reply Target Tracking
+    await MESSAGE_SCHEDULER.on_incoming_group_message(message, bot)
 
     # 8. Custom Trigger Filters (/filter)
     if raw_text and settings.get("custom_filters"):
@@ -3506,6 +3583,8 @@ def generate_settings_page2_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
         [InlineKeyboardButton(text="📏 Message length", callback_data=f"{prefix}menu:msglength:{chat_id}")],
         # Row 10
         [InlineKeyboardButton(text="📢 Channels management 🆕", callback_data=f"{prefix}menu:channels:{chat_id}")],
+        # Row 10B: Message Scheduler (Local Group Schedules)
+        [InlineKeyboardButton(text="📅 Message Scheduler", callback_data=f"{prefix}menu:schedmenu:{chat_id}")],
         # Row 11
         [
             InlineKeyboardButton(text="📢 Mention All", callback_data=f"{prefix}menu:mentionall:{chat_id}"),
@@ -6263,6 +6342,8 @@ def render_submenu(subname: str, chat_title: str, s: Dict[str, Any], chat_id: in
         return format_bannedwords_text(chat_title, s), generate_bannedwords_keyboard(chat_id, is_dm=is_dm)
     elif subname == "recurring":
         return format_recurring_text(chat_title, s), generate_recurring_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "schedmenu":
+        return format_schedmenu_text(chat_title, MESSAGE_SCHEDULER, chat_id), generate_schedmenu_keyboard(chat_id, is_dm=is_dm)
     elif subname == "members":
         return format_members_text(chat_title, s, chat_id=chat_id), generate_members_keyboard(chat_id, is_dm=is_dm)
     elif subname == "masked":
@@ -6489,6 +6570,10 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     elif is_promote_powers_action:
         if not can_promote_powers:
             await query.answer("🔒 Restricted: Only Exempted Admins or Admins with 'Add Admins' right can configure Promote Powers.", show_alert=True)
+            return
+    elif action == "menu" and subname == "schedmenu":
+        if not await check_can_manage_local_scheduler(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
+            await query.answer("🔒 Only the Group Owner or Authorized Admins (non-anonymous) can manage local schedules.", show_alert=True)
             return
     else:
         if not can_full_setup:
@@ -7700,6 +7785,19 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
 # CANCEL WARN INLINE CALLBACK HANDLER (ANY ADMIN VALIDATION)
 # ==============================================================================
 
+@router.callback_query(F.data.startswith("ms:"))
+async def handle_ms_scheduler_callbacks(query: CallbackQuery, bot: Bot) -> None:
+    """Routes all local group Message Scheduler callbacks (strictly scoped to GROUP schedules)."""
+    await handle_scheduler_callback(
+        query=query,
+        bot=bot,
+        engine=MESSAGE_SCHEDULER,
+        auth_checker=check_can_manage_local_scheduler,
+        title_resolver=get_cached_chat_title,
+        pending_input_map=PENDING_CUSTOM_INPUT,
+    )
+
+
 @router.callback_query(F.data.startswith("warn:cancel:"))
 async def handle_cancel_warn_callback(query: CallbackQuery, bot: Bot) -> None:
     """
@@ -8283,6 +8381,9 @@ async def handle_dm_cancel_input(message: Message, bot: Bot) -> None:
         elif subname in ("profmsg_bio", "profmsg_chan", "profmsg_time"):
             back_data = f"dm:menu:profmsgs:{chat_id}"
             back_label = "💬 Return to Violation Reply Messages"
+        elif subname.startswith("sched_"):
+            back_data = f"ms:backedit:{chat_id}"
+            back_label = "📅 Return to Schedule Editor"
         elif subname.startswith("repcust:"):
             await send_or_replace_dm_settings(
                 bot,
@@ -8322,6 +8423,19 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
     # 1. Handle PENDING_CUSTOM_INPUT (Rules, Welcome, Goodbye, etc.)
     if user_id in PENDING_CUSTOM_INPUT:
         chat_id, subname = PENDING_CUSTOM_INPUT.pop(user_id)
+        if subname.startswith("sched_"):
+            if await handle_scheduler_dm_input(
+                message=message,
+                bot=bot,
+                chat_id=chat_id,
+                subname=subname,
+                engine=MESSAGE_SCHEDULER,
+                auth_checker=check_can_manage_local_scheduler,
+                title_resolver=get_cached_chat_title,
+                pending_input_map=PENDING_CUSTOM_INPUT,
+                dm_sender=send_or_replace_dm_settings,
+            ):
+                return
         if subname.startswith("repcust:"):
             authorized = await check_admin_rights(bot, chat_id, user_id, "can_restrict_members")
         elif subname == "authadd":
@@ -10809,9 +10923,14 @@ _CACHED_DASHBOARD_HTML: Optional[str] = None
 
 
 def render_members_dashboard_html() -> str:
-    """Renders high-speed, modern, standalone HTML/JS dashboard for accepted members & broadcasts."""
+    """Renders high-speed, modern, standalone HTML/JS dashboard (Members, Broadcast, & Scheduler)."""
     global _CACHED_DASHBOARD_HTML
     if _CACHED_DASHBOARD_HTML is not None:
+        return _CACHED_DASHBOARD_HTML
+
+    frontend_path = Path(__file__).resolve().parent / "frontend" / "index.html"
+    if frontend_path.is_file():
+        _CACHED_DASHBOARD_HTML = frontend_path.read_text(encoding="utf-8")
         return _CACHED_DASHBOARD_HTML
 
     _CACHED_DASHBOARD_HTML = """<!DOCTYPE html>
@@ -11317,9 +11436,9 @@ async def api_get_members_handler(request: web.Request) -> web.Response:
 
 
 CORS_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Origin": (os.getenv("DASHBOARD_CORS_ORIGIN") or "*").strip() or "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Dashboard-Token",
 }
 
 
@@ -11443,6 +11562,18 @@ async def start_render_health_server() -> Optional[web.AppRunner]:
     app.router.add_options("/api/members", api_options_handler)
     app.router.add_options("/api/broadcast", api_options_handler)
 
+    auth_mgr = register_scheduler_routes(
+        app=app,
+        engine=MESSAGE_SCHEDULER,
+        bot_provider=lambda: GLOBAL_BOT,
+        groups_snapshot_provider=get_scheduler_groups_snapshot,
+        local_admin_checker=check_can_manage_local_scheduler,
+        cors_headers=CORS_HEADERS,
+        bandwidth_cb=lambda n: BANDWIDTH_MONITOR.add_outbound_bytes(n),
+    )
+    if not auth_mgr.is_secret_configured():
+        print("[SCHEDULER AUTH] DASHBOARD_ADMIN_SECRET not set; dashboard scheduler login disabled until configured.", flush=True)
+
     try:
         runner = web.AppRunner(app)
         await runner.setup()
@@ -11551,7 +11682,9 @@ async def main() -> None:
 
     if MongoDBManager.is_connected():
         await MENTION_SCHEDULER.restore_from_db()
+        await MESSAGE_SCHEDULER.hydrate_and_recover()
     MENTION_SCHEDULER.start()
+    MESSAGE_SCHEDULER.start()
 
     # Register admin-only command catalog with Telegram API
     try:
@@ -11577,6 +11710,7 @@ async def main() -> None:
     finally:
         await MENTION_MANAGER.shutdown_all()
         await MENTION_SCHEDULER.stop()
+        await MESSAGE_SCHEDULER.stop()
         await MTPROTO_CLIENT.stop()
         optimizer_task.cancel()
         keepalive_task.cancel()

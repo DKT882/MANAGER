@@ -8,6 +8,17 @@ __pycache__/
 *.local.env
 *.session*
 .sessions/
+*.pem
+*.key
+
+# Databases, backups & logs
+*.db
+*.sqlite*
+*.bak
+*.dump
+logs/
+scratch/
+tmp/
 
 # Virtual environments
 venv/
