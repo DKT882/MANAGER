@@ -965,6 +965,9 @@ async def get_scheduler_groups_snapshot(bot: Optional[Bot]) -> List[Dict[str, An
                 bid = getattr(bot, "id", None) or BOT_IDENTITY.get("id")
                 if bid:
                     bm = await bot.get_chat_member(chat_id=cid, user_id=int(bid))
+                    bm_stat = str(getattr(bm, "status", "") or "").lower()
+                    if bm_stat in ("left", "kicked"):
+                        continue
                     if isinstance(bm, ChatMemberAdministrator):
                         can_send = getattr(bm, "can_post_messages", True)
                         can_del = getattr(bm, "can_delete_messages", False)

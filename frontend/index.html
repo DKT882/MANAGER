@@ -326,14 +326,17 @@
             </div>
 
             <div id="sc-local-group-wrap" class="form-group hidden">
-              <label>Target Group Chat ID</label>
-              <input type="text" id="sc-chat-id" placeholder="-1001234567890">
+              <label>Target Group</label>
+              <select id="sc-chat-id">
+                <option value="">Select a connected group...</option>
+              </select>
             </div>
 
             <div class="toggle-row">
               <label class="check-pill"><input type="checkbox" id="sc-active" checked> Active</label>
               <label class="check-pill"><input type="checkbox" id="sc-del-prev"> Delete Previous</label>
               <label class="check-pill"><input type="checkbox" id="sc-auto-reply"> Auto Reply</label>
+              <label class="check-pill"><input type="checkbox" id="sc-link-preview" checked onchange="updateComposerPreview()"> 🔗 Link Bubble</label>
             </div>
 
             <!-- DURATION CONTROLS -->
@@ -455,6 +458,7 @@
                 <div class="tg-bubble">
                   <div id="preview-media" class="tg-media-banner hidden"></div>
                   <div id="preview-text">Preview will appear here...</div>
+                  <div id="preview-link-bubble" class="hidden" style="margin-top:8px;padding:8px 10px;border-left:3px solid var(--accent-blue);background:rgba(82,136,193,0.12);border-radius:6px;font-size:12px;"></div>
                 </div>
                 <div id="preview-kb" class="tg-kb"></div>
               </div>
@@ -624,8 +628,31 @@ async function loadSchedulerGroups() {
     const data = await apiFetch('/api/scheduler/groups');
     schedGroups = data.groups || [];
     renderGroupPicker();
+    renderLocalGroupDropdown();
     if (selectedGroupId) loadLocalSchedules(selectedGroupId);
   } catch (e) { showToast(e.message, true); }
+}
+
+function renderLocalGroupDropdown(preferredChatId = null) {
+  const sel = document.getElementById('sc-chat-id');
+  if (!sel) return;
+  const keepVal = preferredChatId !== null ? String(preferredChatId || '') : (sel.value || (selectedGroupId ? String(selectedGroupId) : ''));
+  const sorted = [...schedGroups].sort((a, b) =>
+    String(a.chat_title || '').localeCompare(String(b.chat_title || ''), undefined, { sensitivity: 'base' })
+  );
+  const opts = ['<option value="">Select a connected group...</option>'];
+  const seen = new Set();
+  sorted.forEach(g => {
+    const cid = String(g.chat_id);
+    seen.add(cid);
+    const title = g.chat_title || ('Group ' + cid);
+    opts.push(`<option value="${escapeHtml(cid)}">${escapeHtml(title)} (${escapeHtml(cid)})</option>`);
+  });
+  if (keepVal && !seen.has(keepVal)) {
+    opts.push(`<option value="${escapeHtml(keepVal)}">Group ${escapeHtml(keepVal)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = keepVal;
 }
 
 function renderGroupPicker() {
@@ -653,7 +680,7 @@ async function selectSchedulerGroup(chatId) {
   const grp = schedGroups.find(g => g.chat_id === chatId);
   document.getElementById('selected-group-title').textContent = grp ? `${grp.chat_title} (${chatId})` : String(chatId);
   document.getElementById('group-perm-badge').textContent = grp ? (grp.bot_status || 'OK') : 'Connected';
-  document.getElementById('sc-chat-id').value = String(chatId);
+  renderLocalGroupDropdown(String(chatId));
   await loadLocalSchedules(chatId);
 }
 
@@ -736,7 +763,7 @@ function openNewScheduleForm() {
   resetComposer();
   if (schedSubTab === 'groups' && selectedGroupId) {
     document.getElementById('sc-scope').value = 'GROUP';
-    document.getElementById('sc-chat-id').value = String(selectedGroupId);
+    renderLocalGroupDropdown(String(selectedGroupId));
     onScopeChanged();
   }
 }
@@ -750,10 +777,11 @@ function resetComposer() {
   document.getElementById('sc-apply-new').value = 'true';
   document.getElementById('sc-included').value = '';
   document.getElementById('sc-excluded').value = '';
-  document.getElementById('sc-chat-id').value = selectedGroupId ? String(selectedGroupId) : '';
+  renderLocalGroupDropdown(selectedGroupId ? String(selectedGroupId) : '');
   document.getElementById('sc-active').checked = true;
   document.getElementById('sc-del-prev').checked = false;
   document.getElementById('sc-auto-reply').checked = false;
+  document.getElementById('sc-link-preview').checked = true;
   document.getElementById('sc-dur-on').checked = true;
   document.getElementById('sc-dur-mode').value = 'FIXED';
   document.getElementById('sc-fixed-sec').value = 60;
@@ -787,7 +815,7 @@ function editScheduleFromCard(encoded) {
   document.getElementById('sc-apply-new').value = s.apply_to_new_groups !== false ? 'true' : 'false';
   document.getElementById('sc-included').value = (s.included_chat_ids || []).join(', ');
   document.getElementById('sc-excluded').value = (s.excluded_chat_ids || []).join(', ');
-  document.getElementById('sc-chat-id').value = s.chat_id ? String(s.chat_id) : '';
+  renderLocalGroupDropdown(s.chat_id ? String(s.chat_id) : '');
   document.getElementById('sc-active').checked = !!s.active;
   document.getElementById('sc-del-prev').checked = !!s.delete_previous;
   document.getElementById('sc-auto-reply').checked = !!s.auto_reply;
@@ -801,6 +829,7 @@ function editScheduleFromCard(encoded) {
   document.getElementById('sc-keywords').value = (s.keywords || []).join(', ');
   document.getElementById('sc-kw-cool').value = s.keyword_cooldown_sec ?? 5;
   const m = s.message || {};
+  document.getElementById('sc-link-preview').checked = !m.disable_web_page_preview;
   document.getElementById('sc-msg-type').value = m.msg_type || 'text';
   document.getElementById('sc-media-fid').value = m.media_file_id || '';
   document.getElementById('sc-media-url').value = m.media_url || '';
@@ -819,6 +848,10 @@ function onScopeChanged() {
   const isGlobal = document.getElementById('sc-scope').value === 'GLOBAL';
   document.getElementById('sc-global-targets').classList.toggle('hidden', !isGlobal);
   document.getElementById('sc-local-group-wrap').classList.toggle('hidden', isGlobal);
+  if (!isGlobal) {
+    if (!schedGroups.length) loadSchedulerGroups();
+    else renderLocalGroupDropdown();
+  }
 }
 
 function toggleDurInputs() {
@@ -996,6 +1029,17 @@ function updateComposerPreview() {
       : `📎 ${t.toUpperCase()} Attachment ${fid ? '(Cached file_id)' : (url ? '(URL)' : '(No media selected)')}`;
   }
   document.getElementById('preview-text').innerHTML = txt ? sanitizeTelegramPreviewHtml(txt) : '<i style="color:var(--text-secondary)">Message text / caption preview...</i>';
+  const bubbleEl = document.getElementById('preview-link-bubble');
+  if (bubbleEl) {
+    const showBubble = document.getElementById('sc-link-preview') ? document.getElementById('sc-link-preview').checked : true;
+    const urlMatch = String(txt || '').match(/https?:\/\/[^\s<"']+|(?:t\.me|telegram\.me)\/[^\s<"']+/i);
+    if (showBubble && t === 'text' && urlMatch) {
+      bubbleEl.classList.remove('hidden');
+      bubbleEl.innerHTML = `<div style="font-weight:700;color:var(--accent-blue);">🔗 Link Preview Bubble</div><div style="color:var(--text-secondary);word-break:break-all;">${escapeHtml(urlMatch[0])}</div>`;
+    } else {
+      bubbleEl.classList.add('hidden');
+    }
+  }
   const kbEl = document.getElementById('preview-kb');
   kbEl.innerHTML = builderRows.filter(r => r.length > 0).map(r => `
     <div class="tg-kb-row">${r.map(b => `<a class="tg-kb-btn style-${escapeHtml(b.style || 'default')}" href="${escapeHtml(b.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(b.text)} ↗</a>`).join('')}</div>
@@ -1044,6 +1088,7 @@ async function saveComposerSchedule() {
       media_items: albumItems,
       buttons: cleanRows,
       separate_buttons_for_album: true,
+      disable_web_page_preview: !(document.getElementById('sc-link-preview') ? document.getElementById('sc-link-preview').checked : true),
     }
   };
 

@@ -366,11 +366,17 @@ class TestSchedulerEngineAndTelegramUI(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNotNone(self.engine.get_schedule(other_local["schedule_id"]))
 
-            # Owner creates, configures via DM input, and saves a local schedule
+            # Owner toggles Link Bubble (preview) ON/OFF and creates, configures via DM input, and saves a local schedule
             await handle_scheduler_callback(
                 _mk_q(owner, f"ms:new:{self.chat_a}"), self.mock_bot, self.engine,
                 bot.check_can_manage_local_scheduler, bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
             )
+            self.assertFalse(SCHED_DRAFTS[(owner.id, self.chat_a)]["message"]["disable_web_page_preview"])
+            await handle_scheduler_callback(
+                _mk_q(owner, f"ms:dtog:{self.chat_a}:linkprev"), self.mock_bot, self.engine,
+                bot.check_can_manage_local_scheduler, bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
+            )
+            self.assertTrue(SCHED_DRAFTS[(owner.id, self.chat_a)]["message"]["disable_web_page_preview"])
             dm_msg = MagicMock(
                 chat=SimpleNamespace(id=10, type=ChatType.PRIVATE),
                 from_user=owner, text="Local Promo Text", caption=None, html_text="<b>Local Promo Text</b>",

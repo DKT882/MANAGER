@@ -137,12 +137,14 @@ def format_schededit_text(chat_title: str, draft: Dict[str, Any]) -> str:
     kw_list = draft.get("keywords") or []
     kw_lbl = f"ON ({len(kw_list)} kw, {draft.get('keyword_match_mode', 'contains')})" if draft.get("keywords_enabled") else "OFF"
     btn_cnt = sum(len(r) for r in (draft.get("message", {}).get("buttons") or []))
+    link_prev_on = not bool(draft.get("message", {}).get("disable_web_page_preview", False))
     return (
         f"<b>Manager — {html.escape(chat_title)}</b>\n"
         f"<b>{title}</b>\n\n"
         f"• <b>Name:</b> <code>{html.escape(draft.get('name', 'Scheduled Message'))}</code>\n"
         f"• <b>Message:</b> <i>{html.escape(_draft_msg_summary(draft))}</i>\n"
         f"• <b>Buttons:</b> <code>{btn_cnt}</code>\n"
+        f"• <b>Link Bubble:</b> {'🟢 ON' if link_prev_on else '⚪ OFF'}\n"
         f"• <b>Delete Previous:</b> {'🟢 ON' if draft.get('delete_previous') else '⚪ OFF'}\n"
         f"• <b>Duration:</b> <code>{dur_lbl}</code>\n"
         f"• <b>Auto Reply:</b> {'🟢 ON' if draft.get('auto_reply') else '⚪ OFF'}\n"
@@ -155,6 +157,7 @@ def generate_schededit_keyboard(chat_id: int, draft: Dict[str, Any]) -> InlineKe
     dur_lbl = "🟢 ON" if draft.get("duration_enabled") else "⚪ OFF"
     rep_lbl = "🟢 ON" if draft.get("auto_reply") else "⚪ OFF"
     kw_lbl = "🟢 ON" if draft.get("keywords_enabled") else "⚪ OFF"
+    lp_lbl = "🟢 ON" if not bool(draft.get("message", {}).get("disable_web_page_preview", False)) else "⚪ OFF"
     btn_cnt = sum(len(r) for r in (draft.get("message", {}).get("buttons") or []))
     save_lbl = "✅ Save Changes" if draft.get("_editing_id") else "✅ Save & Activate"
     return InlineKeyboardMarkup(inline_keyboard=[
@@ -164,18 +167,21 @@ def generate_schededit_keyboard(chat_id: int, draft: Dict[str, Any]) -> InlineKe
         ],
         [
             InlineKeyboardButton(text=f"🔘 Buttons ({btn_cnt})", callback_data=f"ms:btns:{chat_id}"),
+            InlineKeyboardButton(text=f"🔗 Link Bubble: {lp_lbl}", callback_data=f"ms:dtog:{chat_id}:linkprev"),
+        ],
+        [
             InlineKeyboardButton(text=f"🗑️ Del Prev: {del_lbl}", callback_data=f"ms:dtog:{chat_id}:delprev"),
+            InlineKeyboardButton(text=f"↩️ Auto Reply: {rep_lbl}", callback_data=f"ms:dtog:{chat_id}:reply"),
         ],
         [
             InlineKeyboardButton(text=f"⏱️ Duration: {dur_lbl}", callback_data=f"ms:dtog:{chat_id}:dur"),
             InlineKeyboardButton(text="⚙️ Config Duration", callback_data=f"ms:durcfg:{chat_id}"),
         ],
         [
-            InlineKeyboardButton(text=f"↩️ Auto Reply: {rep_lbl}", callback_data=f"ms:dtog:{chat_id}:reply"),
             InlineKeyboardButton(text=f"🔑 Keywords: {kw_lbl}", callback_data=f"ms:dtog:{chat_id}:kw"),
+            InlineKeyboardButton(text="📝 Config Keywords", callback_data=f"ms:kwcfg:{chat_id}"),
         ],
         [
-            InlineKeyboardButton(text="📝 Config Keywords", callback_data=f"ms:kwcfg:{chat_id}"),
             InlineKeyboardButton(text="👁️ Preview Message", callback_data=f"ms:prev:{chat_id}"),
         ],
         [
@@ -361,6 +367,7 @@ def format_schedview_text(chat_title: str, s: Dict[str, Any], state: Optional[Di
     kw_s = f"ON ({len(s.get('keywords') or [])} keywords)" if s.get("keywords_enabled") else "OFF"
     last_ex = _fmt_ts(state.get("last_execution_at")) if state else "—"
     next_ex = _fmt_ts(state.get("next_execution_at")) if state else "—"
+    lp_on = not bool((s.get("message") or {}).get("disable_web_page_preview", False))
     return (
         f"<b>Manager — {html.escape(chat_title)}</b>\n"
         f"📋 <b>Schedule Details</b>\n\n"
@@ -368,6 +375,7 @@ def format_schedview_text(chat_title: str, s: Dict[str, Any], state: Optional[Di
         f"• <b>ID:</b> <code>{html.escape(s['schedule_id'])}</code>\n"
         f"• <b>Status:</b> {st_lbl}\n"
         f"• <b>Message:</b> <i>{html.escape(_draft_msg_summary(s))}</i>\n"
+        f"• <b>Link Bubble:</b> {'🟢 ON' if lp_on else '⚪ OFF'}\n"
         f"• <b>Duration:</b> <code>{dur_s}</code>\n"
         f"• <b>Target Keywords:</b> <code>{kw_s}</code>\n"
         f"• <b>Auto Reply:</b> {'🟢 ON' if s.get('auto_reply') else '⚪ OFF'}\n"
@@ -550,6 +558,9 @@ async def handle_scheduler_callback(
             draft["auto_reply"] = not bool(draft.get("auto_reply"))
         elif field == "kw":
             draft["keywords_enabled"] = not bool(draft.get("keywords_enabled"))
+        elif field == "linkprev":
+            m_obj = draft.setdefault("message", {})
+            m_obj["disable_web_page_preview"] = not bool(m_obj.get("disable_web_page_preview", False))
         elif field == "durmode":
             draft["duration_mode"] = "RANDOM" if draft.get("duration_mode") == "FIXED" else "FIXED"
         elif field == "kwmode":
