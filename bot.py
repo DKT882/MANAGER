@@ -8283,6 +8283,16 @@ async def handle_dm_cancel_input(message: Message, bot: Bot) -> None:
         elif subname in ("profmsg_bio", "profmsg_chan", "profmsg_time"):
             back_data = f"dm:menu:profmsgs:{chat_id}"
             back_label = "💬 Return to Violation Reply Messages"
+        elif subname.startswith("repcust:"):
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
+                "❌ Custom report duration cancelled.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
+                ]),
+            )
+            return
         else:
             back_data = f"set:menu:{subname}:{chat_id}" if subname != "main" else f"set:page:1:{chat_id}"
             back_label = f"⚙️ Return to {subname.capitalize()} Settings"
@@ -8312,7 +8322,9 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
     # 1. Handle PENDING_CUSTOM_INPUT (Rules, Welcome, Goodbye, etc.)
     if user_id in PENDING_CUSTOM_INPUT:
         chat_id, subname = PENDING_CUSTOM_INPUT.pop(user_id)
-        if subname == "authadd":
+        if subname.startswith("repcust:"):
+            authorized = await check_admin_rights(bot, chat_id, user_id, "can_restrict_members")
+        elif subname == "authadd":
             authorized = await AUTH_SERVICE.can_manage_authorized_admins(
                 bot, chat_id, user_id, is_dm=True
             )
@@ -8325,6 +8337,45 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             return
 
         custom_text = (message.text or "").strip()
+        if subname.startswith("repcust:"):
+            # format: repcust:<prefix>:<kind>:<target_mid>:<target_uid>:<report_chat_id>:<report_msg_id>
+            r_parts = subname.split(":")
+            if len(r_parts) < 7:
+                await send_or_replace_dm_settings(bot, user_id, "❌ Report session expired.")
+                return
+            r_prefix, r_kind, r_mid_s, r_uid_s, r_chat_s, r_rmsg_s = r_parts[1:7]
+            parsed_sec = parse_custom_duration_input(custom_text)
+            if parsed_sec is None:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
+                    "❌ <b>Invalid duration!</b> Send e.g. <code>15m</code>, <code>2h</code>, <code>1d</code>, <code>1w</code>, <code>0</code> for Permanent, or /cancel.",
+                )
+                return
+            action_kind = "mute" if r_kind == "m" else "ban"
+            ok, status_html, short_toast = await _execute_report_moderation(
+                bot, chat_id, int(r_mid_s), int(r_uid_s), message.from_user, action_kind, parsed_sec
+            )
+            try:
+                await bot.edit_message_text(
+                    chat_id=int(r_chat_s),
+                    message_id=int(r_rmsg_s),
+                    text=f"🛡️ <b>REPORT RESOLVED</b>\n\n{status_html}",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+            await send_or_replace_dm_settings(
+                bot,
+                user_id,
+                f"✅ <b>{html.escape(short_toast)}</b>\n\n{status_html}",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🏠 Main Menu", callback_data="dm:main_menu")]
+                ]),
+            )
+            return
         if subname != "admadd" and len(custom_text) > 2000:
             PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
             await send_or_replace_dm_settings(bot, user_id, "❌ Text too long (maximum 2000 characters). Please send a shorter text.")
@@ -9302,6 +9353,264 @@ async def get_report_recipients(bot: Bot, chat_id: int) -> list[types.User]:
     return recipients
 
 
+_REPORT_DURATION_PRESETS: Tuple[Tuple[int, str], ...] = (
+    (900, "15m"),
+    (3600, "1h"),
+    (86400, "1d"),
+    (604800, "1w"),
+)
+
+
+def _extract_report_msg_link(markup: Optional[InlineKeyboardMarkup]) -> Optional[str]:
+    """Extracts the View/Open Message URL from an existing report keyboard without extra RAM."""
+    if not markup or not getattr(markup, "inline_keyboard", None):
+        return None
+    for row in markup.inline_keyboard:
+        for btn in row:
+            if getattr(btn, "url", None):
+                return btn.url
+    return None
+
+
+def _build_report_keyboard(
+    prefix: str,
+    chat_id: int,
+    target_mid: int,
+    target_uid: int,
+    msg_link: Optional[str] = None,
+    include_dismiss: bool = True,
+) -> InlineKeyboardMarkup:
+    """Builds compact primary report action keyboard (Delete, Mute, Ban, View Message)."""
+    row1 = [
+        InlineKeyboardButton(text="🗑️ Delete", callback_data=f"{prefix}:del:{chat_id}:{target_mid}:{target_uid}"),
+        InlineKeyboardButton(text="🔇 Mute", callback_data=f"{prefix}:mute:{chat_id}:{target_mid}:{target_uid}"),
+        InlineKeyboardButton(text="🔨 Ban", callback_data=f"{prefix}:ban:{chat_id}:{target_mid}:{target_uid}"),
+    ]
+    row2: List[InlineKeyboardButton] = []
+    if msg_link:
+        row2.append(InlineKeyboardButton(text="🔗 View Message", url=msg_link))
+    if include_dismiss:
+        row2.append(InlineKeyboardButton(text="✅ Dismiss", callback_data=f"{prefix}:dismiss:{chat_id}:{target_mid}:{target_uid}"))
+    rows = [row1]
+    if row2:
+        rows.append(row2)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _build_report_duration_keyboard(
+    prefix: str,
+    kind: str,
+    chat_id: int,
+    target_mid: int,
+    target_uid: int,
+    msg_link: Optional[str] = None,
+) -> InlineKeyboardMarkup:
+    """Builds compact Mute/Ban duration selector (15m, 1h, 1d, 1w, Custom, Permanent, Back)."""
+    op = "md" if kind == "m" else "bd"
+    base = f"{prefix}:{op}:{chat_id}:{target_mid}:{target_uid}"
+    row_presets_1 = [
+        InlineKeyboardButton(text="⏱️ 15m", callback_data=f"{base}:900"),
+        InlineKeyboardButton(text="⏱️ 1h", callback_data=f"{base}:3600"),
+        InlineKeyboardButton(text="⏱️ 1d", callback_data=f"{base}:86400"),
+    ]
+    row_presets_2 = [
+        InlineKeyboardButton(text="⏱️ 1w", callback_data=f"{base}:604800"),
+        InlineKeyboardButton(text="♾️ Permanent", callback_data=f"{base}:0"),
+    ]
+    row_custom = [
+        InlineKeyboardButton(text="✍️ Custom Duration", callback_data=f"{base}:cust"),
+    ]
+    row_nav = [
+        InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}:back:{chat_id}:{target_mid}:{target_uid}"),
+    ]
+    if msg_link:
+        row_nav.append(InlineKeyboardButton(text="🔗 View Message", url=msg_link))
+    return InlineKeyboardMarkup(inline_keyboard=[row_presets_1, row_presets_2, row_custom, row_nav])
+
+
+async def _execute_report_moderation(
+    bot: Bot,
+    chat_id: int,
+    target_mid: int,
+    target_uid: int,
+    admin_user: types.User,
+    action_kind: str,
+    duration_sec: int = 0,
+) -> Tuple[bool, str, str]:
+    """Shared fast executor for report Delete, Mute (timed/perm), Ban (timed/perm), and Dismiss."""
+    admin_name = html.escape(admin_user.full_name or admin_user.first_name or str(admin_user.id))
+    admin_mention = f'<a href="tg://user?id={admin_user.id}">{admin_name}</a>'
+    dur_label = format_duration(duration_sec, zero_label="Permanent")
+    until_ts = int(time.time() + duration_sec) if duration_sec > 0 else None
+    ok = True
+
+    if action_kind == "del":
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
+        except Exception as e:
+            ok = False
+            status_text = f"⚠️ Could not delete message: <code>{html.escape(str(e))}</code>"
+            short_toast = "Delete failed"
+        else:
+            status_text = f"✅ Message deleted by {admin_mention}."
+            short_toast = "🗑️ Message Deleted"
+    elif action_kind == "mute":
+        try:
+            await bot.restrict_chat_member(
+                chat_id=chat_id,
+                user_id=target_uid,
+                permissions=ChatPermissions(
+                    can_send_messages=False,
+                    can_send_media_messages=False,
+                    can_send_other_messages=False,
+                    can_add_web_page_previews=False,
+                ),
+                until_date=until_ts,
+            )
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=target_mid)
+            except Exception:
+                pass
+            status_text = f"✅ User muted (<code>{dur_label}</code>) &amp; message deleted by {admin_mention}."
+            short_toast = f"🔇 User Muted ({dur_label})"
+        except Exception as e:
+            ok = False
+            status_text = f"⚠️ Could not mute user: <code>{html.escape(str(e))}</code>"
+            short_toast = "Mute failed"
+    elif action_kind == "ban":
+        try:
+            await bot.ban_chat_member(chat_id=chat_id, user_id=target_uid, until_date=until_ts)
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=target_mid)
+            except Exception:
+                pass
+            status_text = f"✅ User banned (<code>{dur_label}</code>) &amp; message deleted by {admin_mention}."
+            short_toast = f"🔨 User Banned ({dur_label})"
+        except Exception as e:
+            ok = False
+            status_text = f"⚠️ Could not ban user: <code>{html.escape(str(e))}</code>"
+            short_toast = "Ban failed"
+    elif action_kind == "dismiss":
+        status_text = f"✅ Report dismissed by {admin_mention}."
+        short_toast = "✅ Report Dismissed"
+    else:
+        return False, "", ""
+
+    DatabaseService.resolve_report_background(chat_id, target_mid, admin_user.id, action_kind)
+    DatabaseService.log_moderation_background(
+        chat_id,
+        admin_user.id,
+        target_uid,
+        f"report_{action_kind}",
+        metadata={"duration_seconds": duration_sec} if action_kind in ("mute", "ban") else None,
+    )
+    return ok, status_text, short_toast
+
+
+async def _handle_report_callback_common(query: CallbackQuery, bot: Bot, prefix: str) -> None:
+    """Shared callback handler for both public group reports (rep:) and private DM reports (pmrep:)."""
+    parts = query.data.split(":")
+    if len(parts) < 5:
+        await query.answer()
+        return
+
+    _, action, chat_id_str, target_mid_str, target_uid_str = parts[:5]
+    try:
+        chat_id = int(chat_id_str)
+        target_mid = int(target_mid_str)
+        target_uid = int(target_uid_str)
+    except ValueError:
+        await query.answer()
+        return
+
+    admin_user = query.from_user
+    sender_chat_id = query.message.sender_chat.id if (prefix == "rep" and query.message and query.message.sender_chat) else None
+    needed_perm = "can_restrict_members" if action in ("mute", "ban", "md", "bd") else "can_delete_messages"
+    if not await check_admin_rights(bot, chat_id, admin_user.id, needed_perm, sender_chat_id=sender_chat_id):
+        await query.answer("❌ Only administrators with required rights can resolve reports.", show_alert=True)
+        return
+
+    msg_link = _extract_report_msg_link(query.message.reply_markup if query.message else None)
+
+    if action in ("mute", "ban"):
+        kind = "m" if action == "mute" else "b"
+        kb = _build_report_duration_keyboard(prefix, kind, chat_id, target_mid, target_uid, msg_link=msg_link)
+        try:
+            await query.message.edit_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        await query.answer("Select Mute duration:" if kind == "m" else "Select Ban duration:")
+        return
+
+    if action == "back":
+        kb = _build_report_keyboard(prefix, chat_id, target_mid, target_uid, msg_link=msg_link, include_dismiss=(prefix == "rep"))
+        try:
+            await query.message.edit_reply_markup(reply_markup=kb)
+        except Exception:
+            pass
+        await query.answer()
+        return
+
+    if action in ("md", "bd"):
+        dur_arg = parts[5] if len(parts) > 5 else "0"
+        kind = "m" if action == "md" else "b"
+        if dur_arg == "cust":
+            if admin_user.id in (1087968824, 777000):
+                await query.answer("💡 Anonymous admins: use a preset above or /mute /ban <time> in group.", show_alert=True)
+                return
+            report_chat_id = query.message.chat.id if (query.message and query.message.chat) else admin_user.id
+            report_msg_id = query.message.message_id if query.message else 0
+            label = "Mute" if kind == "m" else "Ban"
+            subname = f"repcust:{prefix}:{kind}:{target_mid}:{target_uid}:{report_chat_id}:{report_msg_id}"
+            PENDING_CUSTOM_INPUT[admin_user.id] = (chat_id, subname)
+            prompt_html = (
+                f"⏱️ <b>Custom Report {label} Duration</b>\n\n"
+                f"Send duration such as <code>15m</code>, <code>2h</code>, <code>1d</code>, <code>1w</code>, <code>2mo</code>, or <code>0</code> for Permanent.\n"
+                f"<i>Send /cancel to abort.</i>"
+            )
+            try:
+                if prefix == "pmrep" or (query.message and query.message.chat.type == ChatType.PRIVATE):
+                    await send_or_replace_dm_settings(bot, admin_user.id, prompt_html)
+                    await query.answer(f"Send custom {label.lower()} duration in chat...")
+                else:
+                    dm_msg = await bot.send_message(chat_id=admin_user.id, text=prompt_html, parse_mode=ParseMode.HTML)
+                    LAST_DM_SETTINGS_MSG[admin_user.id] = dm_msg.message_id
+                    await query.answer(f"📩 Check your private DM to enter custom {label.lower()} duration!")
+            except Exception:
+                PENDING_CUSTOM_INPUT.pop(admin_user.id, None)
+                await query.answer(
+                    f"💡 Start the bot in DM first for Custom Duration, or use /{label.lower()} <time> in group.",
+                    show_alert=True,
+                )
+            return
+
+        try:
+            duration_sec = max(0, min(31536000, int(dur_arg)))
+        except ValueError:
+            await query.answer()
+            return
+        action_kind = "mute" if kind == "m" else "ban"
+    elif action in ("del", "dismiss"):
+        duration_sec = 0
+        action_kind = action
+    else:
+        await query.answer()
+        return
+
+    _, status_text, short_toast = await _execute_report_moderation(
+        bot, chat_id, target_mid, target_uid, admin_user, action_kind, duration_sec
+    )
+    try:
+        await query.message.edit_text(
+            f"🛡️ <b>REPORT RESOLVED</b>\n\n{status_text}",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        pass
+    await query.answer(short_toast or "Report handled successfully.")
+
+
 @router.message(Command("report"))
 async def handle_report(message: Message, command: CommandObject, bot: Bot) -> None:
     """
@@ -9363,25 +9672,20 @@ async def handle_report(message: Message, command: CommandObject, bot: Bot) -> N
         reason=reason,
     )
 
-    # Inline action buttons for admins right on the public report message
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🗑️ Delete", callback_data=f"rep:del:{chat_id}:{target_mid}:{target_id}"),
-            InlineKeyboardButton(text="🔇 Mute (15m)", callback_data=f"rep:mute:{chat_id}:{target_mid}:{target_id}"),
-            InlineKeyboardButton(text="🔨 Ban", callback_data=f"rep:ban:{chat_id}:{target_mid}:{target_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="🔗 View Message", url=msg_link),
-            InlineKeyboardButton(text="✅ Dismiss", callback_data=f"rep:dismiss:{chat_id}:{target_mid}:{target_id}"),
-        ]
-    ])
+    safe_target = html.escape(target_user.full_name or target_user.first_name or str(target_id))
+    safe_reporter = html.escape(reporter.full_name or reporter.first_name or str(reporter.id))
+    safe_reason = html.escape(reason)
+    safe_snippet = html.escape(snippet)
+    safe_title = html.escape(message.chat.title or "This Group")
+
+    keyboard = _build_report_keyboard("rep", chat_id, target_mid, target_id, msg_link=msg_link, include_dismiss=True)
 
     report_text = (
         f"🚨 <b>MESSAGE REPORTED</b>\n\n"
-        f"👤 <b>Reported User:</b> <a href=\"tg://user?id={target_user.id}\">{target_user.full_name}</a> (<code>{target_user.id}</code>)\n"
-        f"📢 <b>Reported By:</b> <a href=\"tg://user?id={reporter.id}\">{reporter.full_name}</a> (<code>{reporter.id}</code>)\n"
-        f"📝 <b>Reason:</b> <i>{reason}</i>\n"
-        f"💬 <b>Preview:</b> <code>{snippet}</code>\n\n"
+        f"👤 <b>Reported User:</b> <a href=\"tg://user?id={target_id}\">{safe_target}</a> (<code>{target_id}</code>)\n"
+        f"📢 <b>Reported By:</b> <a href=\"tg://user?id={reporter.id}\">{safe_reporter}</a> (<code>{reporter.id}</code>)\n"
+        f"📝 <b>Reason:</b> <i>{safe_reason}</i>\n"
+        f"💬 <b>Preview:</b> <code>{safe_snippet}</code>\n\n"
         f"<i>🔒 Dispatched privately to Owner, Anonymous Admins & Excepted Admins.</i>"
     )
 
@@ -9392,24 +9696,15 @@ async def handle_report(message: Message, command: CommandObject, bot: Bot) -> N
 
     # Private report notification: sent ONLY to Owner + Anonymous Admins + Excepted Admins
     recipients = await get_report_recipients(bot, chat_id)
-    pm_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🗑️ Delete", callback_data=f"pmrep:del:{chat_id}:{target_mid}:{target_id}"),
-            InlineKeyboardButton(text="🔇 Mute (15m)", callback_data=f"pmrep:mute:{chat_id}:{target_mid}:{target_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="🔨 Ban", callback_data=f"pmrep:ban:{chat_id}:{target_mid}:{target_id}"),
-            InlineKeyboardButton(text="🔗 View Message", url=msg_link),
-        ]
-    ])
+    pm_keyboard = _build_report_keyboard("pmrep", chat_id, target_mid, target_id, msg_link=msg_link, include_dismiss=False)
 
     pm_report_text = (
         f"🚨 <b>MEMBER REPORT NOTIFICATION</b>\n\n"
-        f"🏷️ <b>Group:</b> <code>{message.chat.title}</code> (<code>{chat_id}</code>)\n"
-        f"👤 <b>Reported User:</b> <a href=\"tg://user?id={target_user.id}\">{target_user.full_name}</a> (<code>{target_user.id}</code>)\n"
-        f"📢 <b>Reported By:</b> <a href=\"tg://user?id={reporter.id}\">{reporter.full_name}</a> (<code>{reporter.id}</code>)\n"
-        f"📝 <b>Reason:</b> <i>{reason}</i>\n"
-        f"💬 <b>Preview:</b>\n<blockquote>{snippet}</blockquote>\n\n"
+        f"🏷️ <b>Group:</b> <code>{safe_title}</code> (<code>{chat_id}</code>)\n"
+        f"👤 <b>Reported User:</b> <a href=\"tg://user?id={target_id}\">{safe_target}</a> (<code>{target_id}</code>)\n"
+        f"📢 <b>Reported By:</b> <a href=\"tg://user?id={reporter.id}\">{safe_reporter}</a> (<code>{reporter.id}</code>)\n"
+        f"📝 <b>Reason:</b> <i>{safe_reason}</i>\n"
+        f"💬 <b>Preview:</b>\n<blockquote>{safe_snippet}</blockquote>\n\n"
         f"<i>🔒 Delivered exclusively to Owner, Anonymous Admins & Excepted Admins.</i>"
     )
 
@@ -9429,71 +9724,7 @@ async def handle_report(message: Message, command: CommandObject, bot: Bot) -> N
 @router.callback_query(F.data.startswith("rep:"))
 async def handle_report_action_callback(query: CallbackQuery, bot: Bot) -> None:
     """Handles action buttons on public group reports (admin-only execution)."""
-    parts = query.data.split(":")
-    if len(parts) < 5:
-        await query.answer()
-        return
-
-    _, action, chat_id_str, target_mid_str, target_uid_str = parts[:5]
-    chat_id = int(chat_id_str)
-    target_mid = int(target_mid_str)
-    target_uid = int(target_uid_str)
-
-    admin_user = query.from_user
-    needed_perm = "can_restrict_members" if action in ("mute", "ban") else "can_delete_messages"
-    if not await check_admin_rights(bot, chat_id, admin_user.id, needed_perm):
-        await query.answer("❌ Only administrators can resolve reports.", show_alert=True)
-        return
-
-    if action == "del":
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
-        except Exception:
-            pass
-        status_text = f"✅ Message deleted by <a href=\"tg://user?id={admin_user.id}\">{admin_user.full_name}</a>."
-    elif action == "mute":
-        try:
-            until_ts = int(time.time() + 900)  # 15 minutes
-            await bot.restrict_chat_member(
-                chat_id=chat_id,
-                user_id=target_uid,
-                permissions=ChatPermissions(
-                    can_send_messages=False,
-                    can_send_media_messages=False,
-                    can_send_other_messages=False,
-                    can_add_web_page_previews=False,
-                ),
-                until_date=until_ts
-            )
-            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
-        except Exception:
-            pass
-        status_text = f"✅ User muted (15m) & message deleted by <a href=\"tg://user?id={admin_user.id}\">{admin_user.full_name}</a>."
-    elif action == "ban":
-        try:
-            await bot.ban_chat_member(chat_id=chat_id, user_id=target_uid)
-            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
-        except Exception:
-            pass
-        status_text = f"✅ User banned & message deleted by <a href=\"tg://user?id={admin_user.id}\">{admin_user.full_name}</a>."
-    elif action == "dismiss":
-        status_text = f"✅ Report dismissed by <a href=\"tg://user?id={admin_user.id}\">{admin_user.full_name}</a>."
-    else:
-        await query.answer()
-        return
-
-    # Background MongoDB resolution record & audit trail
-    DatabaseService.resolve_report_background(chat_id, target_mid, admin_user.id, action)
-    DatabaseService.log_moderation_background(chat_id, admin_user.id, target_uid, f"report_{action}")
-
-    try:
-        await query.message.edit_text(
-            f"🛡️ <b>REPORT RESOLVED</b>\n\n{status_text}",
-            parse_mode=ParseMode.HTML
-        )
-    except Exception:
-        pass
-    await query.answer("Report handled successfully.")
+    await _handle_report_callback_common(query, bot, "rep")
 
 
 @router.message(Command("show"))
@@ -9525,32 +9756,25 @@ async def handle_show(message: Message, command: CommandObject, bot: Bot) -> Non
         return
 
     chat_id = message.chat.id
-    chat_title = message.chat.title or "This Group"
+    safe_title = html.escape(message.chat.title or "This Group")
     reason = command.args.strip() if command and command.args else "Reported via /show"
     snippet = extract_message_snippet(target_msg)
     msg_link = get_message_link(message.chat, target_msg.message_id)
 
     target_id = target_user.id
     target_mid = target_msg.message_id
+    safe_target = html.escape(target_user.full_name or target_user.first_name or str(target_id))
+    safe_reporter = html.escape(reporter.full_name or reporter.first_name or str(reporter.id))
 
-    pm_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="🗑️ Delete Message", callback_data=f"pmrep:del:{chat_id}:{target_mid}:{target_id}"),
-            InlineKeyboardButton(text="🔇 Mute (15m)", callback_data=f"pmrep:mute:{chat_id}:{target_mid}:{target_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="🔨 Ban User", callback_data=f"pmrep:ban:{chat_id}:{target_mid}:{target_id}"),
-            InlineKeyboardButton(text="🔗 Open Message", url=msg_link),
-        ]
-    ])
+    pm_keyboard = _build_report_keyboard("pmrep", chat_id, target_mid, target_id, msg_link=msg_link, include_dismiss=False)
 
     pm_report_text = (
         f"📬 <b>PRIVATE ADMIN REPORT INCOMING</b>\n\n"
-        f"🏷️ <b>Group:</b> <code>{chat_title}</code> (<code>{chat_id}</code>)\n"
-        f"👤 <b>Reported User:</b> <a href=\"tg://user?id={target_user.id}\">{target_user.full_name}</a> (<code>{target_user.id}</code>)\n"
-        f"📢 <b>Reported By:</b> <a href=\"tg://user?id={reporter.id}\">{reporter.full_name}</a> (<code>{reporter.id}</code>)\n"
-        f"📝 <b>Reason:</b> <i>{reason}</i>\n"
-        f"💬 <b>Preview:</b>\n<blockquote>{snippet}</blockquote>\n\n"
+        f"🏷️ <b>Group:</b> <code>{safe_title}</code> (<code>{chat_id}</code>)\n"
+        f"👤 <b>Reported User:</b> <a href=\"tg://user?id={target_id}\">{safe_target}</a> (<code>{target_id}</code>)\n"
+        f"📢 <b>Reported By:</b> <a href=\"tg://user?id={reporter.id}\">{safe_reporter}</a> (<code>{reporter.id}</code>)\n"
+        f"📝 <b>Reason:</b> <i>{html.escape(reason)}</i>\n"
+        f"💬 <b>Preview:</b>\n<blockquote>{html.escape(snippet)}</blockquote>\n\n"
         f"<i>Use the moderation buttons below to manage this violation directly:</i>"
     )
 
@@ -9591,70 +9815,7 @@ async def handle_show(message: Message, command: CommandObject, bot: Bot) -> Non
 @router.callback_query(F.data.startswith("pmrep:"))
 async def handle_pm_report_action_callback(query: CallbackQuery, bot: Bot) -> None:
     """Handles action buttons taken by an admin inside their private DM."""
-    parts = query.data.split(":")
-    if len(parts) < 5:
-        await query.answer()
-        return
-
-    _, action, chat_id_str, target_mid_str, target_uid_str = parts[:5]
-    chat_id = int(chat_id_str)
-    target_mid = int(target_mid_str)
-    target_uid = int(target_uid_str)
-
-    admin_user = query.from_user
-    needed_perm = "can_restrict_members" if action in ("mute", "ban") else "can_delete_messages"
-    if not await check_admin_rights(bot, chat_id, admin_user.id, needed_perm):
-        await query.answer("❌ You lack administrative permissions in that group.", show_alert=True)
-        return
-
-    if action == "del":
-        try:
-            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
-            result = "🗑️ Message Deleted"
-        except Exception as e:
-            result = f"⚠️ Could not delete: {e}"
-    elif action == "mute":
-        try:
-            until_ts = int(time.time() + 900)
-            await bot.restrict_chat_member(
-                chat_id=chat_id,
-                user_id=target_uid,
-                permissions=ChatPermissions(
-                    can_send_messages=False,
-                    can_send_media_messages=False,
-                    can_send_other_messages=False,
-                    can_add_web_page_previews=False,
-                ),
-                until_date=until_ts
-            )
-            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
-            result = "🔇 User Muted (15m) & Message Deleted"
-        except Exception as e:
-            result = f"⚠️ Could not mute: {e}"
-    elif action == "ban":
-        try:
-            await bot.ban_chat_member(chat_id=chat_id, user_id=target_uid)
-            await bot.delete_message(chat_id=chat_id, message_id=target_mid)
-            result = "🔨 User Banned & Message Deleted"
-        except Exception as e:
-            result = f"⚠️ Could not ban: {e}"
-    else:
-        await query.answer()
-        return
-
-    # Background MongoDB resolution record & audit trail
-    DatabaseService.resolve_report_background(chat_id, target_mid, admin_user.id, action)
-    DatabaseService.log_moderation_background(chat_id, admin_user.id, target_uid, f"report_{action}")
-
-    try:
-        await query.message.edit_text(
-            f"{query.message.text}\n\n✅ <b>Action Taken:</b> {result} (by you)",
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True
-        )
-    except Exception:
-        pass
-    await query.answer(f"Executed: {result}")
+    await _handle_report_callback_common(query, bot, "pmrep")
 
 
 # ------------------------------------------------------------------------------

@@ -868,6 +868,120 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
         self.assertFalse(basic_adm_ok)
         self.assertFalse(member_ok)
 
+    def test_report_mute_and_ban_duration_menus_and_custom(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+        from aiogram.enums import ChatType
+        from aiogram.types import ChatMemberAdministrator, User
+
+        async def _run():
+            chat_id = -1001234567890
+            target_mid = 987654
+            target_uid = 1234567890
+            msg_link = f"https://t.me/c/1234567890/{target_mid}"
+
+            # 1. Verify primary & duration keyboards stay within 64-byte Telegram limit
+            for prefix in ("rep", "pmrep"):
+                main_kb = bot._build_report_keyboard(prefix, chat_id, target_mid, target_uid, msg_link=msg_link, include_dismiss=(prefix == "rep"))
+                for kind in ("m", "b"):
+                    dur_kb = bot._build_report_duration_keyboard(prefix, kind, chat_id, target_mid, target_uid, msg_link=msg_link)
+                    texts = [b.text for r in dur_kb.inline_keyboard for b in r]
+                    self.assertTrue(any("15m" in t for t in texts))
+                    self.assertTrue(any("1d" in t for t in texts))
+                    self.assertTrue(any("Permanent" in t for t in texts))
+                    self.assertTrue(any("Custom" in t for t in texts))
+                    self.assertTrue(any("Back" in t for t in texts))
+                    for row in main_kb.inline_keyboard + dur_kb.inline_keyboard:
+                        for btn in row:
+                            if btn.callback_data:
+                                self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
+
+            bot.ADMIN_CACHE.clear()
+            bot.PENDING_CUSTOM_INPUT.clear()
+            admin_user = User(id=501, is_bot=False, first_name="ModAdmin")
+            adm_member = MagicMock(spec=ChatMemberAdministrator)
+            adm_member.is_anonymous = False
+            adm_member.can_restrict_members = True
+            adm_member.can_delete_messages = True
+            adm_member.can_pin_messages = False
+            adm_member.can_promote_members = False
+            adm_member.can_change_info = False
+            adm_member.can_invite_users = False
+
+            mock_bot = MagicMock()
+            mock_bot.get_chat_member = AsyncMock(return_value=adm_member)
+            mock_bot.restrict_chat_member = AsyncMock()
+            mock_bot.ban_chat_member = AsyncMock()
+            mock_bot.delete_message = AsyncMock()
+            mock_bot.edit_message_text = AsyncMock()
+            mock_bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=777))
+
+            main_kb = bot._build_report_keyboard("rep", chat_id, target_mid, target_uid, msg_link=msg_link, include_dismiss=True)
+
+            def _mk_q(data, is_dm=False, markup=main_kb):
+                q = MagicMock()
+                q.data = data
+                q.from_user = admin_user
+                q.answer = AsyncMock()
+                q.message = MagicMock()
+                q.message.chat = SimpleNamespace(id=501 if is_dm else chat_id, type=ChatType.PRIVATE if is_dm else ChatType.SUPERGROUP)
+                q.message.sender_chat = None
+                q.message.message_id = 333
+                q.message.reply_markup = markup
+                q.message.edit_reply_markup = AsyncMock()
+                q.message.edit_text = AsyncMock()
+                return q
+
+            # 2. Tap Mute -> displays duration menu; Back -> restores main menu
+            q_mute = _mk_q(f"rep:mute:{chat_id}:{target_mid}:{target_uid}")
+            await bot.handle_report_action_callback(q_mute, mock_bot)
+            dur_markup = q_mute.message.edit_reply_markup.await_args.kwargs["reply_markup"]
+            self.assertTrue(any("1d" in b.text for r in dur_markup.inline_keyboard for b in r))
+
+            q_back = _mk_q(f"rep:back:{chat_id}:{target_mid}:{target_uid}", markup=dur_markup)
+            await bot.handle_report_action_callback(q_back, mock_bot)
+            restored = q_back.message.edit_reply_markup.await_args.kwargs["reply_markup"]
+            self.assertTrue(any(b.url == msg_link for r in restored.inline_keyboard for b in r))
+
+            # 3. Execute Mute 1d (86400s)
+            q_m1d = _mk_q(f"rep:md:{chat_id}:{target_mid}:{target_uid}:86400", markup=dur_markup)
+            await bot.handle_report_action_callback(q_m1d, mock_bot)
+            mock_bot.restrict_chat_member.assert_awaited_once()
+            self.assertIsNotNone(mock_bot.restrict_chat_member.await_args.kwargs["until_date"])
+            mock_bot.delete_message.assert_awaited_with(chat_id=chat_id, message_id=target_mid)
+            self.assertIn("1d", q_m1d.message.edit_text.await_args.args[0])
+
+            # 4. Tap Ban -> Permanent (0)
+            q_ban_menu = _mk_q(f"pmrep:ban:{chat_id}:{target_mid}:{target_uid}", is_dm=True)
+            await bot.handle_pm_report_action_callback(q_ban_menu, mock_bot)
+            ban_dur_markup = q_ban_menu.message.edit_reply_markup.await_args.kwargs["reply_markup"]
+            self.assertTrue(any("Permanent" in b.text for r in ban_dur_markup.inline_keyboard for b in r))
+
+            q_bperm = _mk_q(f"pmrep:bd:{chat_id}:{target_mid}:{target_uid}:0", is_dm=True, markup=ban_dur_markup)
+            await bot.handle_pm_report_action_callback(q_bperm, mock_bot)
+            mock_bot.ban_chat_member.assert_awaited_once()
+            self.assertIsNone(mock_bot.ban_chat_member.await_args.kwargs["until_date"])
+            self.assertIn("Permanent", q_bperm.message.edit_text.await_args.args[0])
+
+            # 5. Custom Ban Duration via DM input (2h = 7200s)
+            mock_bot.ban_chat_member.reset_mock()
+            q_bcust = _mk_q(f"pmrep:bd:{chat_id}:{target_mid}:{target_uid}:cust", is_dm=True, markup=ban_dur_markup)
+            await bot.handle_pm_report_action_callback(q_bcust, mock_bot)
+            self.assertIn(501, bot.PENDING_CUSTOM_INPUT)
+
+            dm_dur_msg = MagicMock()
+            dm_dur_msg.chat = SimpleNamespace(id=501, type=ChatType.PRIVATE)
+            dm_dur_msg.from_user = admin_user
+            dm_dur_msg.text = "2h"
+            dm_dur_msg.delete = AsyncMock()
+            await bot.handle_dm_custom_text(dm_dur_msg, mock_bot)
+            mock_bot.ban_chat_member.assert_awaited_once()
+            self.assertIsNotNone(mock_bot.ban_chat_member.await_args.kwargs["until_date"])
+            mock_bot.edit_message_text.assert_awaited_once()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
