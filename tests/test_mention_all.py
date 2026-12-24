@@ -556,10 +556,17 @@ class TestMentionAllEngineAndScheduler(unittest.IsolatedAsyncioTestCase):
             await bot.handle_mention_optin(opt_msg, self.aiogram_bot)
             self.assertNotIn(3003, bot.CHAT_SETTINGS[chat_id]["mention_optout_ids"])
 
-        # 4. Page 2 + DM Mention-All Submenu + Recurring Confirmation Card
+        # 4. Page 1 Mention-All placement + Page 2 2-column layout + DM Mention-All Submenu
+        p1_kb = bot.generate_settings_page1_keyboard(chat_id, is_dm=True)
+        p1_cbs = [b.callback_data for row in p1_kb.inline_keyboard for b in row]
+        self.assertIn(f"dm:menu:mentionall:{chat_id}", p1_cbs)
+
         p2_kb = bot.generate_settings_page2_keyboard(chat_id, is_dm=True)
-        p2_cbs = [b.callback_data for row in p2_kb.inline_keyboard for b in row]
-        self.assertIn(f"dm:menu:mentionall:{chat_id}", p2_cbs)
+        p2_rows = p2_kb.inline_keyboard
+        for r in p2_rows[:6]:
+            self.assertEqual(len(r), 2)
+        self.assertEqual([b.text for b in p2_rows[6]], ["📏 Message length"])
+        self.assertEqual([b.text for b in p2_rows[7]], ["📅 Message Scheduler"])
 
         ma_text, ma_kb = bot.render_submenu("mentionall", "Test Chat", bot.CHAT_SETTINGS[chat_id], chat_id, True)
         ma_labels = [b.text for row in ma_kb.inline_keyboard for b in row]

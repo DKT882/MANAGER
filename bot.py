@@ -3834,6 +3834,7 @@ def generate_settings_page1_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
         # Row 9
         [
             InlineKeyboardButton(text="🕵️ Guardian Bot 🆕", callback_data=f"{prefix}menu:guardian:{chat_id}"),
+            InlineKeyboardButton(text="📢 Mention All", callback_data=f"{prefix}menu:mentionall:{chat_id}"),
         ],
         # Row 10
         [
@@ -3855,43 +3856,45 @@ def generate_settings_page1_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
 
 def generate_settings_page2_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
     """
-    Renders exact Page 2 Settings Menu as shown in reference Image 3.
+    Renders 2-column Page 2 Settings Menu with Message length and Message Scheduler
+    placed on two dedicated full-width rows above the footer controls.
     """
     prefix = "dm:" if is_dm else "set:"
     buttons = [
         # Row 1
-        [InlineKeyboardButton(text="📁 Topic", callback_data=f"{prefix}menu:topic:{chat_id}")],
-        # Row 2
-        [InlineKeyboardButton(text="🔤 Banned Words", callback_data=f"{prefix}menu:bannedwords:{chat_id}")],
-        # Row 3
-        [InlineKeyboardButton(text="🕒 Recurring messages", callback_data=f"{prefix}menu:recurring:{chat_id}")],
-        # Row 4
-        [InlineKeyboardButton(text="👥 Members Management", callback_data=f"{prefix}menu:members:{chat_id}")],
-        # Row 5
-        [InlineKeyboardButton(text="🧕 Masked users", callback_data=f"{prefix}menu:masked:{chat_id}")],
-        # Row 6
-        [InlineKeyboardButton(text="📣 Discussion group 🆕", callback_data=f"{prefix}menu:discussion:{chat_id}")],
-        # Row 7
-        [InlineKeyboardButton(text="📱 Personal Commands", callback_data=f"{prefix}menu:personalcmds:{chat_id}")],
-        # Row 8
-        [InlineKeyboardButton(text="🎭 Magic Stickers&GIFs", callback_data=f"{prefix}menu:magicstickers:{chat_id}")],
-        # Row 9
-        [InlineKeyboardButton(text="📏 Message length", callback_data=f"{prefix}menu:msglength:{chat_id}")],
-        # Row 10
-        [InlineKeyboardButton(text="📢 Channels management 🆕", callback_data=f"{prefix}menu:channels:{chat_id}")],
-        # Row 10B: Message Scheduler (Local Group Schedules)
-        [InlineKeyboardButton(text="📅 Message Scheduler", callback_data=f"{prefix}menu:schedmenu:{chat_id}")],
-        # Row 11
         [
-            InlineKeyboardButton(text="📢 Mention All", callback_data=f"{prefix}menu:mentionall:{chat_id}"),
+            InlineKeyboardButton(text="📁 Topic", callback_data=f"{prefix}menu:topic:{chat_id}"),
+            InlineKeyboardButton(text="🔤 Banned Words", callback_data=f"{prefix}menu:bannedwords:{chat_id}"),
+        ],
+        # Row 2
+        [
+            InlineKeyboardButton(text="🕒 Recurring messages", callback_data=f"{prefix}menu:recurring:{chat_id}"),
+            InlineKeyboardButton(text="👥 Members Management", callback_data=f"{prefix}menu:members:{chat_id}"),
+        ],
+        # Row 3
+        [
+            InlineKeyboardButton(text="🧕 Masked users", callback_data=f"{prefix}menu:masked:{chat_id}"),
+            InlineKeyboardButton(text="📣 Discussion group 🆕", callback_data=f"{prefix}menu:discussion:{chat_id}"),
+        ],
+        # Row 4
+        [
+            InlineKeyboardButton(text="📱 Personal Commands", callback_data=f"{prefix}menu:personalcmds:{chat_id}"),
+            InlineKeyboardButton(text="🎭 Magic Stickers&GIFs", callback_data=f"{prefix}menu:magicstickers:{chat_id}"),
+        ],
+        # Row 5
+        [
+            InlineKeyboardButton(text="📢 Channels management 🆕", callback_data=f"{prefix}menu:channels:{chat_id}"),
             InlineKeyboardButton(text="👑 Promote Powers", callback_data=f"{prefix}menu:promotepowers:{chat_id}"),
         ],
-        # Row 12
+        # Row 6
         [
             InlineKeyboardButton(text="🖋 Permissions", callback_data=f"{prefix}menu:permissions:{chat_id}"),
             InlineKeyboardButton(text="🔍 Log Channel", callback_data=f"{prefix}menu:logchannel:{chat_id}"),
         ],
-        # Row 13 (Language button replaced with Switch Group)
+        # Bottom 2 dedicated rows: Message length & Message Scheduler
+        [InlineKeyboardButton(text="📏 Message length", callback_data=f"{prefix}menu:msglength:{chat_id}")],
+        [InlineKeyboardButton(text="📅 Message Scheduler", callback_data=f"{prefix}menu:schedmenu:{chat_id}")],
+        # Footer
         [
             InlineKeyboardButton(text="◀️ Back", callback_data=f"{prefix}page:1:{chat_id}"),
             InlineKeyboardButton(text="✅ Close", callback_data=f"{prefix}close:{chat_id}"),
@@ -5380,7 +5383,7 @@ def generate_mentionall_keyboard(chat_id: int, is_dm: bool = False) -> InlineKey
             InlineKeyboardButton(text="📊 Operation Status", callback_data=f"{prefix}menu:mastatus:{chat_id}"),
         ],
         [
-            InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:2:{chat_id}"),
+            InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}"),
         ],
     ])
 
