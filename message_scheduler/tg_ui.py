@@ -434,7 +434,7 @@ async def handle_scheduler_callback(
     is_dm = query.message.chat.type == ChatType.PRIVATE if query.message else False
 
     if not await auth_checker(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
-        await query.answer("🔒 Only the Group Owner or Authorized Admins (non-anonymous) can manage local schedules.", show_alert=True)
+        await query.answer("🔒 Only the Group Owner, Anonymous Admins, or Authorized Admins can manage local schedules.", show_alert=True)
         return
 
     chat_title = await title_resolver(bot, chat_id)

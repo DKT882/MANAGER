@@ -942,20 +942,11 @@ async def check_can_manage_local_scheduler(
     """
     Permission enforcement for Telegram local schedule management:
     - Owner: YES (own group)
+    - Verified Anonymous Admin (GroupAnonymousBot in group, or admin with is_anonymous=True in DM): YES
     - Authorized Group Admin (/addadmin / excepted_admins with active tg_admin): YES (own group)
-    - Anonymous Admin (unverifiable personal identity): NO
-    - Regular Member / Unauthorized Admin: NO
+    - Regular Member / Ordinary Unauthorized Admin / Unrelated Channel: NO
     """
-    if not chat_id or not user_id or int(user_id) in (1087968824, 777000):
-        return False
-    if sender_chat_id is not None and int(sender_chat_id) == int(chat_id):
-        return False
-    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id=None, is_dm=is_dm):
-        return False
-    role, _, is_anon = await AUTH_SERVICE.get_telegram_role(bot, chat_id, user_id, is_dm=is_dm)
-    if is_anon or role == "anon_admin":
-        return False
-    return role in ("owner", "tg_admin")
+    return await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm)
 
 
 async def purge_group_everywhere(chat_id: int) -> None:
@@ -6725,7 +6716,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             return
     elif action == "menu" and subname == "schedmenu":
         if not await check_can_manage_local_scheduler(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
-            await query.answer("🔒 Only the Group Owner or Authorized Admins (non-anonymous) can manage local schedules.", show_alert=True)
+            await query.answer("🔒 Only the Group Owner, Anonymous Admins, or Authorized Admins can manage local schedules.", show_alert=True)
             return
     else:
         if not can_full_setup:

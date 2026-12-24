@@ -295,16 +295,24 @@ class TestSchedulerEngineAndTelegramUI(unittest.IsolatedAsyncioTestCase):
     async def test_telegram_ui_permissions_and_global_isolation(self):
         owner = User(id=10, is_bot=False, first_name="Owner")
         member = User(id=20, is_bot=False, first_name="Member")
+        auth_admin = User(id=30, is_bot=False, first_name="AuthAdmin")
+        anon_personal = User(id=40, is_bot=False, first_name="AnonPersonal")
+        plain_admin = User(id=50, is_bot=False, first_name="PlainAdmin")
         anon = User(id=1087968824, is_bot=True, first_name="GroupAnonymousBot")
 
         async def _gcm(chat_id, user_id):
             if user_id == 10:
                 return ChatMemberOwner(user=owner, is_anonymous=False)
+            if user_id in (30, 50):
+                return MagicMock(spec=ChatMemberAdministrator, user=(auth_admin if user_id == 30 else plain_admin), is_anonymous=False)
+            if user_id == 40:
+                return MagicMock(spec=ChatMemberAdministrator, user=anon_personal, is_anonymous=True)
             return ChatMemberMember(user=member)
 
         self.mock_bot.get_chat_member = AsyncMock(side_effect=_gcm)
         bot.ADMIN_CACHE.clear()
         bot.AUTHORIZED_ADMINS_CACHE.clear()
+        bot.AUTHORIZED_ADMINS_CACHE[self.chat_a][30] = {"chat_id": self.chat_a, "user_id": 30, "can_delegate": False}
         bot.CHAT_SETTINGS[self.chat_a] = bot.DEFAULT_CHAT_CONFIG.copy()
 
         with patch("database.service.DatabaseService.upsert_message_schedule", new=AsyncMock(return_value=True)), \
@@ -335,15 +343,43 @@ class TestSchedulerEngineAndTelegramUI(unittest.IsolatedAsyncioTestCase):
                 q.message.edit_text = AsyncMock()
                 return q
 
-            # Anonymous admin is DENIED management access
+            # Verified Anonymous Admin (in-group + personal is_anonymous=True in DM), Owner, & Authorized Admin are ALLOWED
             q_anon = _mk_q(anon, f"ms:menu:{self.chat_a}", is_dm=False, sender_chat_id=self.chat_a)
             await handle_scheduler_callback(
                 q_anon, self.mock_bot, self.engine, bot.check_can_manage_local_scheduler,
                 bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
             )
-            self.assertIn("Only the Group Owner", q_anon.answer.await_args.args[0])
+            q_anon.message.edit_text.assert_awaited_once()
 
-            # Regular member is DENIED
+            q_anon_dm = _mk_q(anon_personal, f"ms:menu:{self.chat_a}", is_dm=True)
+            await handle_scheduler_callback(
+                q_anon_dm, self.mock_bot, self.engine, bot.check_can_manage_local_scheduler,
+                bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
+            )
+            q_anon_dm.message.edit_text.assert_awaited_once()
+
+            q_auth_adm = _mk_q(auth_admin, f"ms:menu:{self.chat_a}", is_dm=True)
+            await handle_scheduler_callback(
+                q_auth_adm, self.mock_bot, self.engine, bot.check_can_manage_local_scheduler,
+                bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
+            )
+            q_auth_adm.message.edit_text.assert_awaited_once()
+
+            # Unrelated channel sender, ordinary unauthorized admin, and regular member are DENIED
+            q_unrel = _mk_q(anon, f"ms:menu:{self.chat_a}", is_dm=False, sender_chat_id=-100999999999)
+            await handle_scheduler_callback(
+                q_unrel, self.mock_bot, self.engine, bot.check_can_manage_local_scheduler,
+                bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
+            )
+            self.assertTrue(q_unrel.answer.await_args.kwargs.get("show_alert"))
+
+            q_plain_adm = _mk_q(plain_admin, f"ms:menu:{self.chat_a}", is_dm=True)
+            await handle_scheduler_callback(
+                q_plain_adm, self.mock_bot, self.engine, bot.check_can_manage_local_scheduler,
+                bot.get_cached_chat_title, bot.PENDING_CUSTOM_INPUT
+            )
+            self.assertTrue(q_plain_adm.answer.await_args.kwargs.get("show_alert"))
+
             q_mem = _mk_q(member, f"ms:menu:{self.chat_a}", is_dm=True)
             await handle_scheduler_callback(
                 q_mem, self.mock_bot, self.engine, bot.check_can_manage_local_scheduler,
