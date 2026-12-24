@@ -6331,24 +6331,30 @@ async def handle_start(message: Message, command: CommandObject, bot: Bot) -> No
             )
             return
 
-    # 2B. Welcome Menu Card (Matching Exact User Screenshot Specification)
-    welcome_text = (
-        "👋 <b>Hello!</b>\n"
-        "<b>BioLink Restrictor</b> is the most complete Bot to help you manage your groups easily and safely!\n\n"
-        "👉 <b>Add me in a Supergroup and promote me as Admin to let me get in action!</b>\n\n"
-        "🔻 <b>WHICH ARE THE COMMANDS?</b> 🔻\n"
-        "Press /help to see all the commands and how they work!\n"
-        "📄 <i>Default protection is active automatically across all connected groups.</i>"
-    )
+    # 2B. Welcome Menu Card (MANAGER Hub)
     try:
         await send_or_replace_dm_settings(
             bot,
             user_id,
-            welcome_text,
+            _DM_WELCOME_TEXT,
             reply_markup=generate_dm_main_menu(bot_user.username or "personal_guardBot")
         )
     except Exception:
         pass
+
+
+_DM_WELCOME_TEXT = (
+    "👋 <b>Hello!</b>\n"
+    "<b>MANAGER</b> is your all-in-one bot for complete group <b>moderation</b>, <b>automation</b>, and <b>maintenance</b> — built for speed, safety, and 24/7 control!\n\n"
+    "⚡ <b>What I handle automatically:</b>\n"
+    "• 🛡️ <b>Moderation:</b> Anti-spam, anti-flood, warns, bio-link &amp; channel checks, and media filters\n"
+    "• ⚙️ <b>Automation:</b> Welcome &amp; join-request approvals, scheduled messages, keyword triggers, and Mention-All\n"
+    "• 🧹 <b>Maintenance:</b> Service cleanup, admin powers, inactive group cleanup, and remote DM controls\n\n"
+    "👉 <b>Add me to a Supergroup and promote me as Admin to get started!</b>\n\n"
+    "🔻 <b>EXPLORE COMMANDS &amp; SETUP</b> 🔻\n"
+    "Press /help or use the buttons below to see commands and configure your groups.\n"
+    "📄 <i>Default smart protection is active automatically across all connected groups.</i>"
+)
 
 
 @router.callback_query(F.data == "dm:main_menu")
@@ -6359,17 +6365,9 @@ async def handle_dm_main_menu(query: CallbackQuery, bot: Bot) -> None:
         PENDING_CUSTOM_INPUT.pop(query.from_user.id, None)
         PENDING_CUSTOM_WARN.pop(query.from_user.id, None)
     bot_user = await bot.get_me()
-    welcome_text = (
-        "👋 <b>Hello!</b>\n"
-        "<b>BioLink Restrictor</b> is the most complete Bot to help you manage your groups easily and safely!\n\n"
-        "👉 <b>Add me in a Supergroup and promote me as Admin to let me get in action!</b>\n\n"
-        "🔻 <b>WHICH ARE THE COMMANDS?</b> 🔻\n"
-        "Press /help to see all the commands and how they work!\n"
-        "📄 <i>Default protection is active automatically across all connected groups.</i>"
-    )
     try:
         await query.message.edit_text(
-            welcome_text,
+            _DM_WELCOME_TEXT,
             reply_markup=generate_dm_main_menu(bot_user.username or "personal_guardBot"),
             parse_mode=ParseMode.HTML
         )
@@ -6522,9 +6520,9 @@ async def handle_dm_info(query: CallbackQuery, bot: Bot) -> None:
     uptime_sec = int(time.time() - BOT_START_TIME)
     active_groups_count = len([c for c in CHAT_SETTINGS.keys() if c < 0])
     info_text = (
-        "ℹ️ <b>Information & Protection Status</b>\n\n"
-        "🛡️ <b>BioLink Restrictor & High-Speed Manager</b>\n"
-        "Engineered for sub-millisecond group moderation, real-time link/channel restrictions, and automated protection.\n\n"
+        "ℹ️ <b>Information &amp; Protection Status</b>\n\n"
+        "🛡️ <b>MANAGER — Full Group Moderation, Automation &amp; Maintenance Bot</b>\n"
+        "Engineered for high-speed group moderation, scheduled automation, member onboarding, and continuous maintenance.\n\n"
         "📊 <b>System Overview:</b>\n"
         f"• <b>Status:</b> <code>ONLINE (UP)</code>\n"
         f"• <b>Engine Loop:</b> <code>{LOOP_ENGINE}</code> (Near-C execution)\n"
@@ -6532,13 +6530,10 @@ async def handle_dm_info(query: CallbackQuery, bot: Bot) -> None:
         f"• <b>Active Groups:</b> <code>{active_groups_count}</code>\n"
         f"• <b>Cached Admin Chats:</b> <code>{len({k[0] for k in ADMIN_CACHE.keys()})}</code>\n"
         f"• <b>Violations Handled:</b> <code>{METRICS.get('violations_handled', 0)}</code>\n\n"
-        "🛡️ <b>Included Capabilities:</b>\n"
-        "• 🤖 <b>Anti-Bot:</b> Instantly bans unauthorized bots added to groups.\n"
-        "• 🧹 <b>Service Cleaner:</b> Automatically purges user join/left notifications.\n"
-        "• 🔗 <b>Link & Channel Restriction:</b> Real-time in-chat link blocking.\n"
-        "• 🎭 <b>Media Filter:</b> Blocks stickers, GIFs, voice, audio, and documents.\n"
-        "• ⚡ <b>Anti-Flood:</b> Windowed spam detection with instant mute.\n"
-        "• ⚠️ <b>Smart Warn:</b> Warning accumulation ceiling with automated ban/mute.\n"
+        "⚙️ <b>Included Capabilities:</b>\n"
+        "• 🛡️ <b>Moderation:</b> Anti-bot, bio-link &amp; connected-channel checks, link/media filters, smart warn &amp; anti-flood.\n"
+        "• 📅 <b>Automation:</b> Fixed/random scheduled messages, keyword triggers, auto-approve requests, Mention-All &amp; <code>/admins</code>.\n"
+        "• 🧹 <b>Maintenance:</b> Service cleanup, promote power presets, admin delegation &amp; 5-day inactive group auto-cleanup.\n"
     )
     back_markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="⬅️ Back", callback_data="dm:main_menu")]
