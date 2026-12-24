@@ -209,9 +209,11 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "connected_channel_msg": "",
     "profile_msg_autodel": True,
     "profile_msg_autodel_seconds": 5,
-    # Admin reporting (@Admin)
+    # Admin reporting (@Admin / @Admins / /admins)
     "admin_alert_enabled": True,
     "admin_alert_pm": True,
+    "admins_skip_anonymous": False,
+    "admins_skip_owner": False,
     # Blocks / Blacklist
     "blacklist_enabled": True,
     "blacklisted_users": [],
@@ -415,6 +417,7 @@ RE_CYRILLIC = re.compile(r"[\u0400-\u04FF]")
 RE_CHINESE = re.compile(r"[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF]")
 RE_PORN = re.compile(r"\b(porn|xxx|nude|sex|hentai|onlyfans|nsfw|pussy|dick|boobs|erotic|milf)\b", re.IGNORECASE)
 RE_MENTION = re.compile(r"@[\w\d_]+")
+RE_ADMIN_MENTION_TRIG = re.compile(r"(?:^|\s)@admins?(?:@[A-Za-z0-9_]+)?(?=$|\s|[.,!?:;])", re.IGNORECASE)
 
 # ==============================================================================
 # SYSTEM HEALTH & PERFORMANCE METRICS REGISTRY
@@ -1566,6 +1569,114 @@ router = Router(name="high_speed_admin_router")
 # 0. SERVICE MESSAGE CLEANER & MEMBER LIFECYCLE (WELCOME / GOODBYE / CAPTCHA)
 # ==============================================================================
 
+async def get_mentionable_admins(bot: Bot, chat_id: int, settings: Dict[str, Any]) -> List[types.User]:
+    """
+    Retrieves group administrators eligible to be mentioned by /admins, @admin, or @admins.
+    Respects per-group settings:
+    - admins_skip_owner (default False -> Owner included)
+    - admins_skip_anonymous (default False -> Anonymous admins included)
+    Excludes bots and deduplicates user IDs.
+    """
+    try:
+        all_admins = await bot.get_chat_administrators(chat_id)
+    except Exception:
+        return []
+
+    skip_owner = bool(settings.get("admins_skip_owner", False))
+    skip_anon = bool(settings.get("admins_skip_anonymous", False))
+    targets: List[types.User] = []
+    seen_ids: set[int] = set()
+
+    for adm in all_admins:
+        adm_user = getattr(adm, "user", None)
+        if not adm_user or getattr(adm_user, "is_bot", False):
+            continue
+        uid = int(adm_user.id)
+        if uid in seen_ids:
+            continue
+        is_owner = isinstance(adm, ChatMemberOwner) or str(getattr(adm, "status", "")).lower() == "creator"
+        is_anon = bool(getattr(adm, "is_anonymous", False))
+        if is_owner and skip_owner:
+            continue
+        if (not is_owner) and is_anon and skip_anon:
+            continue
+        seen_ids.add(uid)
+        targets.append(adm_user)
+
+    return targets
+
+
+async def trigger_admins_mention(bot: Bot, message: Message, reason: str = "") -> List[int]:
+    """
+    Mentions eligible group admins (including Owner and Anonymous Admins unless skipped)
+    in response to /admins, @admin, or @admins, while also optionally sending PM alerts.
+    Returns list of mentioned admin user IDs.
+    """
+    chat_id = message.chat.id
+    settings = CHAT_SETTINGS[chat_id]
+    if not settings.get("admin_alert_enabled", True):
+        return []
+
+    targets = await get_mentionable_admins(bot, chat_id, settings)
+    reply_target_id = (
+        message.reply_to_message.message_id
+        if getattr(message, "reply_to_message", None)
+        else message.message_id
+    )
+    thread_id = getattr(message, "message_thread_id", None)
+
+    if not targets:
+        try:
+            await send_ephemeral(
+                message,
+                "ℹ️ No eligible administrators to mention with the current Skip Owner / Skip Anonymous settings.",
+                delay=6,
+            )
+        except Exception:
+            pass
+        return []
+
+    note_clean = RE_ADMIN_MENTION_TRIG.sub(" ", reason or "").strip()
+    note_line = f"💬 <i>{html.escape(note_clean[:300])}</i>\n" if note_clean else ""
+
+    mentioned_ids: List[int] = []
+    # Send in safe chunks of up to 25 mentions per message to stay safely within Telegram limits
+    for idx in range(0, len(targets), 25):
+        chunk = targets[idx:idx + 25]
+        mentions_html: List[str] = []
+        for u in chunk:
+            mentioned_ids.append(int(u.id))
+            uname = getattr(u, "username", None)
+            label = f"@{html.escape(uname)}" if uname else html.escape(u.first_name or "Admin")
+            mentions_html.append(f"<a href='tg://user?id={int(u.id)}'>{label}</a>")
+        header = "🆘 <b>Calling Group Administrators:</b>\n" if idx == 0 else "🆘 <b>Administrators (cont.):</b>\n"
+        body = f"{header}{note_line if idx == 0 else ''}{' '.join(mentions_html)}"
+        send_kw: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": body,
+            "parse_mode": ParseMode.HTML,
+            "reply_to_message_id": reply_target_id,
+            "disable_web_page_preview": True,
+        }
+        if thread_id:
+            send_kw["message_thread_id"] = int(thread_id)
+        try:
+            await bot.send_message(**send_kw)
+        except Exception:
+            send_kw.pop("reply_to_message_id", None)
+            send_kw.pop("message_thread_id", None)
+            try:
+                await bot.send_message(**send_kw)
+            except Exception:
+                pass
+
+    caller = message.from_user
+    if caller and not caller.is_bot and settings.get("admin_alert_pm", True):
+        await trigger_admin_alert(bot, message, caller, note_clean or "Summoned via @admin /admins")
+
+    return mentioned_ids
+
+
 async def trigger_admin_alert(bot: Bot, message: Message, user: types.User, reason: str) -> None:
     chat_id = message.chat.id
     chat_title = CHAT_TITLES.get(chat_id, "Group")
@@ -2655,7 +2766,20 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
         return
 
     user = message.from_user
-    if not user or user.is_bot:
+    if not user:
+        return
+    is_anon_group_sender = bool(
+        message.sender_chat and int(message.sender_chat.id) == int(chat_id) and int(user.id) == 1087968824
+    )
+    if user.is_bot and not is_anon_group_sender:
+        return
+    _record_group_activity(chat_id, getattr(message.chat, "title", None))
+
+    # Anonymous group sender typing @admin / @admins skips user-moderation checks and mentions admins cleanly
+    raw_msg_text = message.text or message.caption or ""
+    if is_anon_group_sender:
+        if raw_msg_text and settings.get("admin_alert_enabled", True) and RE_ADMIN_MENTION_TRIG.search(raw_msg_text):
+            await trigger_admins_mention(bot, message, reason=raw_msg_text)
         return
 
     # Ingress username caching for sub-microsecond command target resolution
@@ -2912,11 +3036,27 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
             except Exception:
                 pass
 
-    # 9. @Admin Calling Report Trigger
+    # 9. @Admin / @Admins Summon & Admin Mention Trigger
     if raw_text and settings.get("admin_alert_enabled", True):
-        if "@admin" in raw_text.lower():
-            reason = raw_text.replace("@admin", "").replace("@Admin", "").strip() or "Summoned via @admin"
-            await trigger_admin_alert(bot, message, user, reason)
+        if RE_ADMIN_MENTION_TRIG.search(raw_text):
+            await trigger_admins_mention(bot, message, reason=raw_text)
+
+
+@router.message(Command("admins"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_admins_command(message: Message, command: CommandObject, bot: Bot) -> None:
+    """Mentions all eligible group admins (including Owner and Anonymous Admins unless skipped)."""
+    if not message.chat:
+        return
+    chat_id = message.chat.id
+    if message.chat.title:
+        CHAT_TITLES[chat_id] = message.chat.title
+    settings = await ensure_chat_settings_loaded(chat_id)
+    _record_group_activity(chat_id, message.chat.title)
+    if not settings.get("admin_alert_enabled", True):
+        await send_ephemeral(message, "ℹ️ Admin mentioning (<code>/admins</code>, <code>@admin</code>) is currently disabled in settings.", delay=5)
+        return
+    reason = (command.args or "").strip() if command and command.args else ""
+    await trigger_admins_mention(bot, message, reason=reason)
 
 
 # ==============================================================================
@@ -3241,7 +3381,20 @@ async def handle_kickme(message: Message, bot: Bot) -> None:
     await wipe_trigger(message)
 
     user = message.from_user
-    if not user or user.is_bot:
+    if not user:
+        return
+    is_anon_group_sender = bool(
+        message.sender_chat and int(message.sender_chat.id) == int(chat_id) and int(user.id) == 1087968824
+    )
+    if user.is_bot and not is_anon_group_sender:
+        return
+    _record_group_activity(chat_id, getattr(message.chat, "title", None))
+
+    # Anonymous group sender typing @admin / @admins skips user-moderation checks and mentions admins cleanly
+    raw_msg_text = message.text or message.caption or ""
+    if is_anon_group_sender:
+        if raw_msg_text and settings.get("admin_alert_enabled", True) and RE_ADMIN_MENTION_TRIG.search(raw_msg_text):
+            await trigger_admins_mention(bot, message, reason=raw_msg_text)
         return
 
     # Ingress username caching for sub-microsecond command target resolution
@@ -4332,14 +4485,29 @@ def generate_authadmins_keyboard(chat_id: int, is_dm: bool = False, page: int = 
 def format_admincall_text(chat_title: str, s: Dict[str, Any]) -> str:
     st = "🟢 Enabled" if s.get("admin_alert_enabled", True) else "🔴 Disabled"
     pm = "🟢 Enabled" if s.get("admin_alert_pm", True) else "🔴 Disabled"
+    skip_anon = bool(s.get("admins_skip_anonymous", False))
+    skip_owner = bool(s.get("admins_skip_owner", False))
     cnt = len(s.get("excepted_admins", []))
+
+    if skip_anon and skip_owner:
+        scope_str = "Admins Only (Skipping Owner & Anonymous)"
+    elif skip_anon:
+        scope_str = "Admins & Owner (Skipping Anonymous Admins)"
+    elif skip_owner:
+        scope_str = "Admins & Anonymous Admins (Skipping Owner)"
+    else:
+        scope_str = "All Admins (Including Owner & Anonymous Admins)"
+
     return (
-        "<b>Manager</b>\n"
-        "🆘 <b>@Admin Summon & Reports</b>\n"
-        "Members can alert administrators about violations by typing @admin or /admin.\n\n"
-        f"<b>Status:</b> {st}\n"
-        f"<b>Forward to Admin PMs:</b> {pm}\n"
-        f"<b>Configured Excepted Admins:</b> <code>{cnt}</code>"
+        f"<b>Manager — {html.escape(chat_title)}</b>\n"
+        "🆘 <b>Admin Mention &amp; Alert Settings</b>\n"
+        "Mention admins in chat using <code>/admins</code>, <code>@admin</code>, or <code>@admins</code>.\n\n"
+        f"• <b>Mention Status:</b> {st}\n"
+        f"• <b>Target Scope:</b> <code>{scope_str}</code>\n"
+        f"• <b>Skip Anonymous Admin:</b> {'🟡 ON (Skipped)' if skip_anon else '⚪ OFF (Included)'}\n"
+        f"• <b>Skip Group Owner:</b> {'🟡 ON (Skipped)' if skip_owner else '⚪ OFF (Included)'}\n"
+        f"• <b>Forward Alerts to PM:</b> {pm}\n"
+        f"• <b>Configured Exempted Admins:</b> <code>{cnt}</code>"
     )
 
 
@@ -4348,11 +4516,19 @@ def generate_admincall_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyb
     s = CHAT_SETTINGS[chat_id]
     st = "🟢 ON" if s.get("admin_alert_enabled", True) else "⚪ OFF"
     pm = "🟢 ON" if s.get("admin_alert_pm", True) else "⚪ OFF"
+    sa = "🟡 ON" if s.get("admins_skip_anonymous", False) else "⚪ OFF"
+    so = "🟡 ON" if s.get("admins_skip_owner", False) else "⚪ OFF"
     cnt = len(s.get("excepted_admins", []))
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🔔 State: {st}", callback_data=f"{prefix}toggle:admin_alert_enabled:{chat_id}:admincall")],
-        [InlineKeyboardButton(text=f"📩 PM Alerts: {pm}", callback_data=f"{prefix}toggle:admin_alert_pm:{chat_id}:admincall")],
-        [InlineKeyboardButton(text=f"👥 Excepted Admins ({cnt})", callback_data=f"{prefix}menu:excepted:{chat_id}")],
+        [
+            InlineKeyboardButton(text=f"🔔 State: {st}", callback_data=f"{prefix}toggle:admin_alert_enabled:{chat_id}:admincall"),
+            InlineKeyboardButton(text=f"📩 PM Alerts: {pm}", callback_data=f"{prefix}toggle:admin_alert_pm:{chat_id}:admincall"),
+        ],
+        [
+            InlineKeyboardButton(text=f"🕵️ Skip Anon: {sa}", callback_data=f"{prefix}toggle:admins_skip_anonymous:{chat_id}:admincall"),
+            InlineKeyboardButton(text=f"👑 Skip Owner: {so}", callback_data=f"{prefix}toggle:admins_skip_owner:{chat_id}:admincall"),
+        ],
+        [InlineKeyboardButton(text=f"👥 Exempted Admins ({cnt})", callback_data=f"{prefix}menu:excepted:{chat_id}")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")],
     ])
 
@@ -5789,7 +5965,7 @@ def format_excepted_text(chat_title: str, s: Dict[str, Any]) -> str:
         f"Group: <code>{chat_title}</code>\n\n"
         f"Designated administrators who have full setup permissions and receive confidential <code>/show</code> reports:\n"
         f"{list_str}\n\n"
-        f"👉 <b>How to add:</b> Reply to the admin's message with <code>/addexcept</code> or send <code>/addexcept @admin</code>.\n"
+        f"👉 <b>How to add:</b> Reply to the admin's message with <code>/exemptadmin</code> or send <code>/exemptadmin @admin</code>.\n"
         f"👉 <b>Private DM access:</b> Once added, they can manage settings in Private DM via @{bot_name}."
     )
 
@@ -6394,15 +6570,17 @@ async def handle_dm_help_callback(query: CallbackQuery) -> None:
         "• <code>/promote</code> - Elevate to admin with configured default/custom powers\n"
         "• <code>/demote</code> - Strip all administrator rights\n"
         "• <code>/all</code> or <code>@all</code> - Mention eligible group members cleanly in batches of 10\n"
+        "• <code>/admins</code>, <code>@admin</code>, <code>@admins</code> - Mention group admins (configurable Owner/Anonymous skip)\n"
         "• <code>/cancel</code> - Immediately stop an active Mention-All operation\n"
         "• <code>/optout</code> / <code>/optin</code> - Opt out or back in for Mention-All alerts\n"
         "• <code>/warn [reason]</code> - Issue warning increment with automated ceiling\n"
         "• <code>/resetwarn</code> - Clear user warning counter\n"
+        "• <code>/admins</code>, <code>@admin</code>, <code>@admins</code> - Mention group admins (configurable Owner/Anonymous skip)\n"
         "• <code>/report [reason]</code> - (Reply only) Publicly flag message for review\n"
         "• <code>/show [reason]</code> - (Reply only) Forward report to admins in PM\n"
-        "• <code>/addexcept</code> - Designate admin to receive confidential reports\n"
-        "• <code>/remexcept</code> - Remove admin from report recipients\n"
-        "• <code>/excepted</code> - List currently configured Excepted Admins\n"
+        "• <code>/exemptadmin</code> - Add an exempted/report admin\n"
+        "• <code>/remexceptadmin</code> - Remove an exempted/report admin\n"
+        "• <code>/exemptlist</code> - List all exempted/report admins\n"
         "• <code>/free</code> - Allow member to send stickers &amp; media (except links)\n"
         "• <code>/free bio</code> - Exempt member from bio links &amp; connected channel checks\n"
         "• <code>/unfree</code>, <code>/unfree bio</code>, <code>/freelist</code> - Remove or list exemptions\n"
@@ -9510,11 +9688,12 @@ async def handle_help(message: Message, bot: Bot) -> None:
         "• <code>/demote</code> - Strip all administrator rights\n"
         "• <code>/warn</code> - Issue warning increment with automated ceiling\n"
         "• <code>/resetwarn</code> - Clear user warning counter\n"
+        "• <code>/admins</code>, <code>@admin</code>, <code>@admins</code> - Mention group admins (configurable Owner/Anonymous skip)\n"
         "• <code>/report [reason]</code> - (Reply only) Publicly flag message for review\n"
         "• <code>/show [reason]</code> - (Reply only) Forward report to admins in PM\n"
-        "• <code>/addexcept</code> - Designate admin to receive confidential reports\n"
-        "• <code>/remexcept</code> - Remove admin from report recipients\n"
-        "• <code>/excepted</code> - List currently configured Excepted Admins\n"
+        "• <code>/exemptadmin</code> - Add an exempted/report admin\n"
+        "• <code>/remexceptadmin</code> - Remove an exempted/report admin\n"
+        "• <code>/exemptlist</code> - List all exempted/report admins\n"
         "• <code>/free</code> - Allow member to send stickers &amp; media (except links)\n"
         "• <code>/free bio</code> - Exempt member from bio links &amp; connected channel checks\n"
         "• <code>/unfree</code>, <code>/unfree bio</code>, <code>/freelist</code> - Remove or list exemptions\n"
@@ -10076,9 +10255,9 @@ async def handle_pm_report_action_callback(query: CallbackQuery, bot: Bot) -> No
 
 
 # ------------------------------------------------------------------------------
-# 9. Excepted Admin Management (/addexcept, /remexcept, /excepted)
+# 9. Excepted Admin Management (/exemptadmin, /remexceptadmin, /exemptlist)
 # ------------------------------------------------------------------------------
-@router.message(Command("addexcept", "exceptadmin", "exemptadmin", "addexempt", "exempt", "except"))
+@router.message(Command("exemptadmin"))
 async def handle_add_except_admin(message: Message, command: CommandObject, bot: Bot) -> None:
     """Designates an admin as an Excepted Admin to receive report notifications and access settings."""
     await wipe_trigger(message)
@@ -10136,7 +10315,7 @@ async def handle_add_except_admin(message: Message, command: CommandObject, bot:
         pass
 
 
-@router.message(Command("remexcept", "unexceptadmin", "unexemptadmin", "remexempt", "delexempt", "delexcept"))
+@router.message(Command("remexceptadmin"))
 async def handle_rem_except_admin(message: Message, command: CommandObject, bot: Bot) -> None:
     """Removes an admin from the Excepted Admins list."""
     await wipe_trigger(message)
@@ -10148,7 +10327,7 @@ async def handle_rem_except_admin(message: Message, command: CommandObject, bot:
     target_id, _, _ = await resolve_target(message, command, bot=bot)
     if not target_id:
         try:
-            notice = await message.answer("⚠️ Please reply to the admin's message or specify their username/ID: <code>/remexcept @admin</code>", parse_mode=ParseMode.HTML)
+            notice = await message.answer("⚠️ Please reply to the admin's message or specify their username/ID: <code>/remexceptadmin @admin</code>", parse_mode=ParseMode.HTML)
             await asyncio.sleep(5)
             await notice.delete()
         except Exception:
@@ -10177,7 +10356,7 @@ async def handle_rem_except_admin(message: Message, command: CommandObject, bot:
         pass
 
 
-@router.message(Command("excepted", "exempted", "exemptadmins", "exceptadmins", "exemptlist"))
+@router.message(Command("exemptlist"))
 async def handle_list_excepted_admins(message: Message, bot: Bot) -> None:
     """Lists all Excepted Admins in the chat."""
     await wipe_trigger(message)
@@ -10208,7 +10387,7 @@ async def handle_list_excepted_admins(message: Message, bot: Bot) -> None:
         text = (
             "👥 <b>Exempted Admins:</b> <i>None configured.</i>\n\n"
             "<i>Currently, settings and reports are restricted to the Group Owner & Anonymous Admins.</i>\n\n"
-            "👉 To add an admin, reply to their message with <code>/addexcept</code> or send: <code>/addexcept @admin</code>"
+            "👉 To add an admin, reply to their message with <code>/exemptadmin</code> or send: <code>/exemptadmin @admin</code>"
         )
 
     try:
@@ -10661,12 +10840,10 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="setlog", description="Set audit log channel"),
         BotCommand(command="report", description="(Reply only) Report message publicly"),
         BotCommand(command="show", description="(Reply only) Report message to admins in PM"),
-        BotCommand(command="exemptadmin", description="Add an exempted admin for setup & commands"),
-        BotCommand(command="unexemptadmin", description="Remove an exempted admin"),
-        BotCommand(command="exempted", description="List all exempted admins"),
-        BotCommand(command="addexcept", description="Designate admin to receive reports"),
-        BotCommand(command="remexcept", description="Remove admin from report recipients"),
-        BotCommand(command="excepted", description="List excepted report admins"),
+        BotCommand(command="admins", description="Mention group admins, owner & anonymous admins"),
+        BotCommand(command="exemptadmin", description="Add an exempted/report admin"),
+        BotCommand(command="remexceptadmin", description="Remove an exempted/report admin"),
+        BotCommand(command="exemptlist", description="List exempted/report admins"),
         BotCommand(command="free", description="Exempt user media (/free bio for bio & channel)"),
         BotCommand(command="unfree", description="Remove media or bio exemptions"),
         BotCommand(command="freelist", description="List exempted members"),
@@ -10682,9 +10859,11 @@ async def setup_bot_commands(bot: Bot) -> None:
 
     # Commands visible to regular members inside group chats
     group_member_commands = [
+        BotCommand(command="admins", description="Mention group admins, owner & anonymous admins"),
         BotCommand(command="rules", description="View group regulations"),
         BotCommand(command="report", description="(Reply only) Report message publicly"),
         BotCommand(command="show", description="(Reply only) Report message to admins in PM"),
+        BotCommand(command="admins", description="Mention group admins, owner & anonymous admins"),
     ]
 
     private_commands = [

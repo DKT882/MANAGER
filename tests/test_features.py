@@ -994,6 +994,8 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
             bot.LAST_GROUP_ACTIVITY_TS.clear()
             bot.ACCEPTED_MEMBERS_CACHE.clear()
             bot.WARN_CACHE.clear()
+            bot.AUTHORIZED_ADMINS_CACHE.clear()
+            bot.PROFILE_EXEMPTIONS_CACHE.clear()
             bot.MESSAGE_SCHEDULER.clear_runtime_state()
 
             stale_cid = -100901001
@@ -1056,6 +1058,123 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
                 # Real incoming message resets 5-day clock for active_cid
                 bot._record_group_activity(active_cid, "Active Group", now_epoch=now_ts)
                 self.assertAlmostEqual(bot.LAST_GROUP_ACTIVITY_TS[active_cid], now_ts, places=1)
+
+        asyncio.run(_run())
+
+    def test_admins_mention_commands_skip_options_and_dm_access(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiogram.enums import ChatType
+        from aiogram.types import ChatMemberAdministrator, ChatMemberMember, ChatMemberOwner, User
+
+        async def _run():
+            chat_id = -100777999
+            bot.ADMIN_CACHE.clear()
+            bot.AUTHORIZED_ADMINS_CACHE.clear()
+            bot.CHAT_SETTINGS[chat_id] = bot.DEFAULT_CHAT_CONFIG.copy()
+            bot.CHAT_TITLES[chat_id] = "Admin Call Group"
+
+            u_owner = User(id=101, is_bot=False, first_name="OwnerOne", username="owner_u")
+            u_anon = User(id=102, is_bot=False, first_name="AnonAdmin", username=None)
+            u_reg = User(id=103, is_bot=False, first_name="RegAdmin", username="reg_adm")
+            u_bot = User(id=104, is_bot=True, first_name="HelperBot", username="helper_bot")
+            u_mem = User(id=200, is_bot=False, first_name="RegularMember")
+
+            adm_owner = ChatMemberOwner(user=u_owner, is_anonymous=False)
+            adm_anon = MagicMock(spec=ChatMemberAdministrator, user=u_anon, is_anonymous=True)
+            adm_reg = MagicMock(spec=ChatMemberAdministrator, user=u_reg, is_anonymous=False)
+            adm_bot = MagicMock(spec=ChatMemberAdministrator, user=u_bot, is_anonymous=False)
+
+            mock_bot = MagicMock()
+            mock_bot.id = 999
+            mock_bot.get_chat_administrators = AsyncMock(return_value=[adm_owner, adm_anon, adm_reg, adm_bot])
+            mock_bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=555))
+
+            async def _gcm(chat_id, user_id):
+                if user_id == 101:
+                    return adm_owner
+                if user_id == 102:
+                    return adm_anon
+                if user_id == 103:
+                    return adm_reg
+                return ChatMemberMember(user=u_mem)
+
+            mock_bot.get_chat_member = AsyncMock(side_effect=_gcm)
+
+            # 1. Default -> /admins, @admin, @admins include Owner, Anonymous Admin & Regular Admins (never bots)
+            msg = MagicMock()
+            msg.chat = SimpleNamespace(id=chat_id, type=ChatType.SUPERGROUP, title="Admin Call Group")
+            msg.from_user = u_mem
+            msg.message_id = 300
+            msg.reply_to_message = SimpleNamespace(message_id=299, from_user=u_mem)
+            msg.message_thread_id = None
+            msg.link = None
+            msg.text = "@admins please help"
+            msg.caption = None
+
+            with patch.object(bot.DatabaseService, "save_settings_background", new=MagicMock()):
+                mentioned = await bot.trigger_admins_mention(mock_bot, msg, reason="@admins please help")
+                self.assertEqual(set(mentioned), {101, 102, 103})
+                sent_txt = mock_bot.send_message.await_args.kwargs["text"]
+                self.assertIn("tg://user?id=101", sent_txt)
+                self.assertIn("tg://user?id=102", sent_txt)
+                self.assertIn("tg://user?id=103", sent_txt)
+                self.assertEqual(mock_bot.send_message.await_args.kwargs["reply_to_message_id"], 299)
+
+                # 2. Skip Anonymous Admin ON -> excludes 102, keeps Owner & Regular Admin
+                bot.CHAT_SETTINGS[chat_id]["admins_skip_anonymous"] = True
+                mentioned_no_anon = await bot.trigger_admins_mention(mock_bot, msg, reason="@admin")
+                self.assertEqual(set(mentioned_no_anon), {101, 103})
+
+                # 3. Skip Owner ON & Skip Anonymous OFF -> excludes 101, keeps Anonymous & Regular Admin
+                bot.CHAT_SETTINGS[chat_id]["admins_skip_anonymous"] = False
+                bot.CHAT_SETTINGS[chat_id]["admins_skip_owner"] = True
+                mentioned_no_owner = await bot.trigger_admins_mention(mock_bot, msg, reason="")
+                self.assertEqual(set(mentioned_no_owner), {102, 103})
+
+                # 4. /admins command handler invocation works cleanly
+                cmd_msg = MagicMock()
+                cmd_msg.chat = SimpleNamespace(id=chat_id, type=ChatType.SUPERGROUP, title="Admin Call Group")
+                cmd_msg.from_user = u_mem
+                cmd_msg.message_id = 301
+                cmd_msg.reply_to_message = None
+                cmd_msg.message_thread_id = None
+                cmd_msg.link = None
+                await bot.handle_admins_command(cmd_msg, SimpleNamespace(args="urgent"), mock_bot)
+                self.assertIn("tg://user?id=102", mock_bot.send_message.await_args.kwargs["text"])
+
+                # 5. DM Settings access: Authorized Admin, Owner, Anonymous Admin allowed; unauthorized regular admin/member denied
+                bot.AUTHORIZED_ADMINS_CACHE[chat_id][103] = {"chat_id": chat_id, "user_id": 103, "can_delegate": False}
+                q_auth = MagicMock(
+                    data=f"dm:toggle:admins_skip_owner:{chat_id}:admincall",
+                    from_user=u_reg,
+                    answer=AsyncMock(),
+                    message=MagicMock(chat=SimpleNamespace(id=103, type=ChatType.PRIVATE), sender_chat=None, message_id=9, edit_text=AsyncMock()),
+                )
+                prev_val = bot.CHAT_SETTINGS[chat_id]["admins_skip_owner"]
+                await bot.handle_settings_callback(q_auth, mock_bot)
+                self.assertEqual(bot.CHAT_SETTINGS[chat_id]["admins_skip_owner"], not prev_val)
+
+                # Personal anonymous admin in DM also allowed
+                q_anon_dm = MagicMock(
+                    data=f"dm:toggle:admins_skip_anonymous:{chat_id}:admincall",
+                    from_user=u_anon,
+                    answer=AsyncMock(),
+                    message=MagicMock(chat=SimpleNamespace(id=102, type=ChatType.PRIVATE), sender_chat=None, message_id=10, edit_text=AsyncMock()),
+                )
+                await bot.handle_settings_callback(q_anon_dm, mock_bot)
+                self.assertTrue(bot.CHAT_SETTINGS[chat_id]["admins_skip_anonymous"])
+
+                # Regular member denied from changing DM settings
+                q_mem = MagicMock(
+                    data=f"dm:toggle:admins_skip_owner:{chat_id}:admincall",
+                    from_user=u_mem,
+                    answer=AsyncMock(),
+                    message=MagicMock(chat=SimpleNamespace(id=200, type=ChatType.PRIVATE), sender_chat=None, message_id=11, edit_text=AsyncMock()),
+                )
+                await bot.handle_settings_callback(q_mem, mock_bot)
+                self.assertTrue(q_mem.answer.await_args.kwargs.get("show_alert"))
 
         asyncio.run(_run())
 

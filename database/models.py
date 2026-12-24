@@ -202,6 +202,8 @@ class ChatSettingsModel(BaseModel):
     connected_channel_msg: str = Field(default="", description="Custom group message sent after Connected Channel violation delete")
     profile_msg_autodel: bool = Field(default=True, description="Auto-delete bot group message sent after profile violation deletion")
     profile_msg_autodel_seconds: int = Field(default=5, ge=1, le=86400, description="Seconds before auto-deleting bot profile violation message")
+    admins_skip_anonymous: bool = Field(default=False, description="Skip anonymous admins when /admins, @admin, or @admins is triggered")
+    admins_skip_owner: bool = Field(default=False, description="Skip group owner when /admins, @admin, or @admins is triggered")
     last_activity_at: Optional[float] = Field(default=None, description="UTC epoch timestamp of last message activity in this group")
 
     # Future-Proofing Extensibility Bags
@@ -297,6 +299,8 @@ class ChatSettingsModel(BaseModel):
             "connected_channel_msg": str(getattr(self, "connected_channel_msg", "") or ""),
             "profile_msg_autodel": getattr(self, "profile_msg_autodel", True),
             "profile_msg_autodel_seconds": max(1, min(86400, int(getattr(self, "profile_msg_autodel_seconds", 5) or 5))),
+            "admins_skip_anonymous": bool(getattr(self, "admins_skip_anonymous", False)),
+            "admins_skip_owner": bool(getattr(self, "admins_skip_owner", False)),
             "last_activity_at": float(self.last_activity_at) if self.last_activity_at is not None else datetime.now(timezone.utc).timestamp(),
         })
         return data
@@ -421,6 +425,8 @@ class ChatSettingsModel(BaseModel):
             connected_channel_msg=str(mem_dict.get("connected_channel_msg", "") or ""),
             profile_msg_autodel=bool(mem_dict.get("profile_msg_autodel", True)),
             profile_msg_autodel_seconds=max(1, min(86400, int(mem_dict.get("profile_msg_autodel_seconds", 5) or 5))),
+            admins_skip_anonymous=bool(mem_dict.get("admins_skip_anonymous", False)),
+            admins_skip_owner=bool(mem_dict.get("admins_skip_owner", False)),
             last_activity_at=act_ts,
             metadata=meta_obj,
             custom_attributes=custom_attrs,
