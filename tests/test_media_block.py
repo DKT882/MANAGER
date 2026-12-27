@@ -646,6 +646,64 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fresh["block_links"])
         self.assertTrue(fresh["flood_protection"])
 
+    async def test_durations_ui_and_multi_unit_parser(self):
+        from media_block.ui import format_media_durations_text, generate_media_durations_keyboard, handle_media_block_dm_input
+
+        self.assertEqual(
+            bot.parse_custom_duration_input("3 month 2 days 12 hours 4 minutes 34 seconds"),
+            3 * 2592000 + 2 * 86400 + 12 * 3600 + 4 * 60 + 34,
+        )
+        self.assertEqual(bot.parse_custom_duration_input("1h 30m"), 5400)
+        self.assertIsNone(bot.parse_custom_duration_input("29 seconds"))
+        self.assertIsNone(bot.parse_custom_duration_input("366 days"))
+        self.assertEqual(bot.parse_custom_duration_input("off"), 0)
+
+        s = copy.deepcopy(bot.DEFAULT_CHAT_CONFIG)
+        txt = format_media_durations_text("My Group", s)
+        self.assertIn("Mute Duration:", txt)
+        self.assertIn("15 minutes", txt)
+        kb = generate_media_durations_keyboard(self.chat_a, s, page=1, is_dm=True)
+        for row in kb.inline_keyboard:
+            for btn in row:
+                self.assertNotIn("...", btn.text)
+                self.assertLessEqual(len(btn.text), 22)
+
+        # Custom duration prompt + Cancel flow
+        fake_bot = make_fake_bot()
+        pending = {}
+        q_prompt = MagicMock()
+        q_prompt.from_user = SimpleNamespace(id=1001)
+        q_prompt.message = MagicMock()
+        q_prompt.message.edit_text = AsyncMock()
+        q_prompt.answer = AsyncMock()
+        await handle_media_block_callback(
+            q_prompt, fake_bot, self.chat_a, ["dm", "mb", "custm", str(self.chat_a), "1"],
+            s, "My Group", True, AsyncMock(return_value=True), pending, AsyncMock()
+        )
+        self.assertIn(1001, pending)
+        sent_prompt = q_prompt.message.edit_text.call_args.args[0]
+        self.assertIn("Send now the duration of the chosen punishment", sent_prompt)
+        self.assertIn("3 month 2 days 12 hours 4 minutes 34 seconds", sent_prompt)
+        reply_kb = q_prompt.message.edit_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(reply_kb.inline_keyboard[0][0].text, "❌ Cancel")
+
+        # Cancel clears pending state and restores duration menu
+        await handle_media_block_callback(
+            q_prompt, fake_bot, self.chat_a, ["dm", "mb", "durcancel", str(self.chat_a), "1"],
+            s, "My Group", True, AsyncMock(return_value=True), pending, AsyncMock()
+        )
+        self.assertNotIn(1001, pending)
+
+        # Valid DM input updates field atomically
+        dm_msg = make_msg(chat_id=1001, user_id=1001, text="3 month 2 days 12 hours 4 minutes 34 seconds")
+        dm_sender = AsyncMock()
+        handled = await handle_media_block_dm_input(
+            dm_msg, fake_bot, self.chat_a, "mb_custb_1", s, "My Group",
+            pending, AsyncMock(return_value=True), dm_sender, bot.parse_custom_duration_input
+        )
+        self.assertTrue(handled)
+        self.assertEqual(s["media_ban_duration"], 3 * 2592000 + 2 * 86400 + 12 * 3600 + 4 * 60 + 34)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

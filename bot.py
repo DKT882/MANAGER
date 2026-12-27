@@ -1183,8 +1183,10 @@ def parse_time_duration(duration_str: Optional[str]) -> Tuple[int, str]:
 
 def parse_custom_duration_input(raw_str: str) -> Optional[int]:
     """
-    Parses custom admin duration input from private DM settings (e.g. '1d', '1w', '2mo', '2M', '15m', '0', 'never').
-    Returns duration in seconds (0 = permanent/never), or None if invalid/out of bounds.
+    Parses custom admin duration input from private DM settings:
+    - Single tokens: '1d', '1w', '2mo', '2M', '15m', '0', 'never'
+    - Multi-unit natural phrases: '3 month 2 days 12 hours 4 minutes 34 seconds', '1h 30m'
+    Returns duration in seconds (0 = permanent/off), or None if invalid/out of bounds (30s..365d).
     """
     if not raw_str:
         return None
@@ -1194,23 +1196,38 @@ def parse_custom_duration_input(raw_str: str) -> Optional[int]:
         return 0
 
     match = RE_DURATION.match(cleaned)
-    if not match:
-        return None
-
-    val_str, raw_unit = match.groups()
-    amount = int(val_str)
-    if amount <= 0:
-        return 0
-
-    if raw_unit == "M":
-        mult = 2592000
+    if match:
+        val_str, raw_unit = match.groups()
+        amount = int(val_str)
+        if amount <= 0:
+            return 0
+        if raw_unit == "M":
+            mult = 2592000
+        else:
+            entry = _UNIT_MULTIPLIERS.get(raw_unit.lower())
+            if not entry:
+                return None
+            mult = entry[0]
+        total_seconds = amount * mult
     else:
-        entry = _UNIT_MULTIPLIERS.get(raw_unit.lower())
-        if not entry:
+        # Support multi-part natural expressions e.g. "3 month 2 days 12 hours 4 minutes 34 seconds"
+        normalized = cleaned.replace(",", " ").strip()
+        if not re.fullmatch(r"(?:\d+\s*[a-zA-Z]+\s*)+", normalized):
             return None
-        mult = entry[0]
+        total_seconds = 0
+        matched_any = False
+        for num_s, unit_s in re.findall(r"(\d+)\s*([a-zA-Z]+)", normalized):
+            matched_any = True
+            amt = int(num_s)
+            mult = 2592000 if unit_s == "M" else (_UNIT_MULTIPLIERS.get(unit_s.lower(), (0, ""))[0])
+            if mult <= 0:
+                return None
+            total_seconds += amt * mult
+        if not matched_any:
+            return None
+        if total_seconds <= 0:
+            return 0
 
-    total_seconds = amount * mult
     # Telegram restriction bounds: minimum 30s (sub-30s treated as forever), cap at 365 days
     if total_seconds < 30 or total_seconds > 31536000:
         return None

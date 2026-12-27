@@ -30,10 +30,10 @@ from .catalog import (
 )
 
 UPPERCASE_PRESETS: Tuple[Tuple[int, int, str], ...] = (
-    (6, 65, "Strict (6+ / 65%)"),
-    (8, 70, "Default (8+ / 70%)"),
-    (12, 80, "Relaxed (12+ / 80%)"),
-    (20, 85, "Lenient (20+ / 85%)"),
+    (6, 65, "Strict 6+/65%"),
+    (8, 70, "Default 8+/70%"),
+    (12, 80, "Relaxed 12+/80%"),
+    (20, 85, "Lenient 20+/85%"),
 )
 
 
@@ -48,6 +48,24 @@ def _fmt_duration(seconds: int) -> str:
     if sec % 60 == 0:
         return f"{sec // 60}m"
     return f"{sec}s"
+
+
+def _fmt_duration_long(seconds: int) -> str:
+    sec = int(seconds or 0)
+    if sec <= 0:
+        return "Off (Permanent)"
+    parts: List[str] = []
+    for unit_sec, singular, plural in (
+        (2592000, "month", "months"),
+        (86400, "day", "days"),
+        (3600, "hour", "hours"),
+        (60, "minute", "minutes"),
+        (1, "second", "seconds"),
+    ):
+        if sec >= unit_sec:
+            qty, sec = divmod(sec, unit_sec)
+            parts.append(f"{qty} {singular if qty == 1 else plural}")
+    return " ".join(parts) if parts else "0 seconds"
 
 
 def _make_btn(
@@ -198,12 +216,12 @@ def format_media_durations_text(chat_title: str, settings: Dict[str, Any]) -> st
 
     return (
         f"<b>{html.escape(chat_title)}</b>\n"
-        "🔇🕒🚷 <b>Media Block — Durations &amp; Thresholds</b>\n\n"
-        f"🔇 <b>Mute Duration:</b> <code>{_fmt_duration(mute_sec)}</code>\n"
-        f"🚷 <b>Ban Duration:</b> <code>{_fmt_duration(ban_sec)}</code>\n"
-        f"🆎 <b>Uppercase Trigger:</b> <code>{min_letters}+ cased letters &amp; ≥{min_pct}% CAPS</code>\n\n"
-        "<i>Note: Telegram Bot API treats restrictions under 30s as permanent; "
-        "short durations automatically include a safety buffer.</i>"
+        "🔇🕒🚷 <b>Media Block — Punishment Durations</b>\n\n"
+        f"🔇 <b>Mute Duration:</b> <code>{_fmt_duration_long(mute_sec)}</code>\n"
+        f"🚷 <b>Ban Duration:</b> <code>{_fmt_duration_long(ban_sec)}</code>\n"
+        f"🆎 <b>Uppercase Limit:</b> <code>{min_letters}+ letters &amp; ≥{min_pct}% CAPS</code>\n\n"
+        "<i>Minimum: 30 seconds | Maximum: 365 days\n"
+        "Tap Set Mute / Set Ban to enter any custom duration.</i>"
     )
 
 
@@ -221,61 +239,64 @@ def generate_media_durations_keyboard(
     min_letters = int(settings.get("uppercase_min_letters", 8))
     min_pct = int(settings.get("uppercase_min_percent", 70))
 
-    rows: List[List[InlineKeyboardButton]] = []
-
-    # Mute presets (rows of 4)
-    mute_btns: List[InlineKeyboardButton] = []
-    for sec, label in MEDIA_MUTE_DURATION_PRESETS:
-        active = mute_sec == sec
-        mute_btns.append(
+    rows: List[List[InlineKeyboardButton]] = [
+        [
             _make_btn(
-                f"{'✅ ' if active else '🔇 '}{label}",
-                f"{prefix}mb:setm:{chat_id}:{page_num}:{sec}",
-                style="success" if active else None,
+                "🔇 Set Mute Duration",
+                f"{prefix}mb:custm:{chat_id}:{page_num}",
+                style="primary",
                 force_default_style=force_default_style,
-            )
-        )
-        if len(mute_btns) == 4:
-            rows.append(mute_btns)
-            mute_btns = []
-    mute_btns.append(
-        _make_btn(
-            "✏️ Custom Mute",
-            f"{prefix}mb:custm:{chat_id}:{page_num}",
-            style="primary",
-            force_default_style=force_default_style,
-        )
-    )
-    if mute_btns:
-        rows.append(mute_btns)
-
-    # Ban presets (rows of 4)
-    ban_btns: List[InlineKeyboardButton] = []
-    for sec, label in MEDIA_BAN_DURATION_PRESETS:
-        active = ban_sec == sec
-        ban_btns.append(
+            ),
             _make_btn(
-                f"{'✅ ' if active else '🚷 '}{label}",
-                f"{prefix}mb:setb:{chat_id}:{page_num}:{sec}",
-                style="success" if active else None,
+                "🚷 Set Ban Duration",
+                f"{prefix}mb:custb:{chat_id}:{page_num}",
+                style="primary",
                 force_default_style=force_default_style,
-            )
-        )
-        if len(ban_btns) == 4:
-            rows.append(ban_btns)
-            ban_btns = []
-    ban_btns.append(
-        _make_btn(
-            "✏️ Custom Ban",
-            f"{prefix}mb:custb:{chat_id}:{page_num}",
-            style="primary",
-            force_default_style=force_default_style,
-        )
-    )
-    if ban_btns:
-        rows.append(ban_btns)
+            ),
+        ],
+        [
+            _make_btn(
+                f"{'✅ ' if mute_sec == 900 else '🔇 '}15m",
+                f"{prefix}mb:setm:{chat_id}:{page_num}:900",
+                style="success" if mute_sec == 900 else None,
+                force_default_style=force_default_style,
+            ),
+            _make_btn(
+                f"{'✅ ' if mute_sec == 3600 else '🔇 '}1h",
+                f"{prefix}mb:setm:{chat_id}:{page_num}:3600",
+                style="success" if mute_sec == 3600 else None,
+                force_default_style=force_default_style,
+            ),
+            _make_btn(
+                f"{'✅ ' if mute_sec == 0 else '🔇 '}Perm",
+                f"{prefix}mb:setm:{chat_id}:{page_num}:0",
+                style="success" if mute_sec == 0 else None,
+                force_default_style=force_default_style,
+            ),
+        ],
+        [
+            _make_btn(
+                f"{'✅ ' if ban_sec == 86400 else '🚷 '}1d",
+                f"{prefix}mb:setb:{chat_id}:{page_num}:86400",
+                style="success" if ban_sec == 86400 else None,
+                force_default_style=force_default_style,
+            ),
+            _make_btn(
+                f"{'✅ ' if ban_sec == 604800 else '🚷 '}7d",
+                f"{prefix}mb:setb:{chat_id}:{page_num}:604800",
+                style="success" if ban_sec == 604800 else None,
+                force_default_style=force_default_style,
+            ),
+            _make_btn(
+                f"{'✅ ' if ban_sec == 0 else '🚷 '}Perm",
+                f"{prefix}mb:setb:{chat_id}:{page_num}:0",
+                style="success" if ban_sec == 0 else None,
+                force_default_style=force_default_style,
+            ),
+        ],
+    ]
 
-    # Uppercase thresholds (2 per row)
+    # Uppercase thresholds (2 per row, clean fit)
     upp_row: List[InlineKeyboardButton] = []
     for ml, mp, label in UPPERCASE_PRESETS:
         active = (min_letters == ml and min_pct == mp)
@@ -543,16 +564,47 @@ async def handle_media_block_callback(
             return
         kind_key = f"mb_{subop}_{page}"
         pending_input_map[user_id] = (chat_id, kind_key)
-        kind_lbl = "Mute" if subop == "custm" else "Ban"
-        await dm_sender(
-            bot,
-            user_id,
-            f"✏️ <b>Custom Media {kind_lbl} Duration</b> for <b>{html.escape(chat_title)}</b>\n\n"
-            "Send a duration like <code>30s</code>, <code>15m</code>, <code>6h</code>, <code>7d</code>, "
-            "or <code>0</code> for <b>Permanent</b>.\n"
-            "Send /cancel to abort.",
+        kind_lbl = "🔇 Mute" if subop == "custm" else "🚷 Ban"
+        cur_sec = int(
+            settings.get(
+                "media_mute_duration" if subop == "custm" else "media_ban_duration",
+                DEFAULT_MUTE_DURATION_SEC if subop == "custm" else DEFAULT_BAN_DURATION_SEC,
+            )
+        )
+        cur_long = _fmt_duration_long(cur_sec)
+        prompt_text = (
+            f"<b>{html.escape(chat_title)}</b>\n"
+            f"Send now the duration of the chosen punishment\n"
+            f"<b>({kind_lbl})</b>\n\n"
+            "<b>Minimum:</b> <code>30 seconds</code>\n"
+            "<b>Maximum:</b> <code>365 days</code>\n\n"
+            "<b>Example of format:</b> <code>3 month 2 days 12 hours 4 minutes 34 seconds</code>\n\n"
+            f"<b>Current duration:</b> <code>{cur_long}</code>"
+        )
+        prefix = "dm:" if is_dm else "set:"
+        await _edit_with_style_fallback(
+            query,
+            prompt_text,
+            lambda fallback: InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [_make_btn("❌ Cancel", f"{prefix}mb:durcancel:{chat_id}:{page}", force_default_style=fallback)]
+                ]
+            ),
         )
         await query.answer()
+        return
+
+    if subop == "durcancel":
+        pending_input_map.pop(user_id, None)
+        text = format_media_durations_text(chat_title, settings)
+        await _edit_with_style_fallback(
+            query,
+            text,
+            lambda fallback: generate_media_durations_keyboard(
+                chat_id, settings, page=page, is_dm=is_dm, force_default_style=fallback
+            ),
+        )
+        await query.answer("Cancelled.")
         return
 
     await query.answer()
@@ -590,11 +642,18 @@ async def handle_media_block_dm_input(
     parsed = duration_parser(raw)
     if parsed is None:
         pending_input_map[user_id] = (chat_id, subname)
+        cancel_kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:mb:durcancel:{chat_id}:{page}")]]
+        )
         await dm_sender(
             bot,
             user_id,
-            "❌ <b>Invalid duration!</b> Send values between <code>30s</code> and <code>365d</code> "
-            "(e.g. <code>30s</code>, <code>10m</code>, <code>2h</code>, <code>7d</code>), or <code>0</code> for Permanent.",
+            "❌ <b>Invalid duration!</b>\n\n"
+            "<b>Minimum:</b> <code>30 seconds</code>\n"
+            "<b>Maximum:</b> <code>365 days</code>\n\n"
+            "<b>Example of format:</b> <code>3 month 2 days 12 hours 4 minutes 34 seconds</code>\n"
+            "<i>Or send <code>0</code> / <code>off</code> for Permanent.</i>",
+            reply_markup=cancel_kb,
         )
         return True
 
