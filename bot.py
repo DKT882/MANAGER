@@ -105,6 +105,20 @@ from message_scheduler.tg_ui import (
     handle_scheduler_callback,
     handle_scheduler_dm_input,
 )
+from media_block import (
+    AlbumModerationCoordinator,
+    classify_message_categories,
+    evaluate_and_enforce_media_block,
+    format_media_block_text,
+    generate_media_block_keyboard,
+    get_normalized_media_rules,
+    handle_media_block_callback,
+    handle_media_block_dm_input,
+    has_any_active_media_rule,
+    resolve_overlapping_rules,
+    set_category_punishment,
+    toggle_category_delete,
+)
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router, types
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -142,6 +156,11 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "block_photo": False,
     "block_video": False,
     "media_action": "delete",  # 'delete' or 'warn'
+    "media_rules": {},
+    "media_mute_duration": 900,
+    "media_ban_duration": 86400,
+    "uppercase_min_letters": 8,
+    "uppercase_min_percent": 70,
     # Link filters
     "block_links": False,
     "admin_links_block": False,
@@ -928,6 +947,7 @@ PROFILE_INSPECTOR = ProfileInspectionService(
     max_cache_entries=5000,
     max_concurrency=5,
 )
+MEDIA_COORDINATOR = AlbumModerationCoordinator()
 
 MESSAGE_SCHEDULER = MessageSchedulerEngine(
     bot_provider=lambda: GLOBAL_BOT,
@@ -2558,6 +2578,9 @@ async def verify_member_profile_on_message(message: Message, bot: Bot) -> bool:
         need_channel=need_channel,
     )
 
+    if snapshot is None:
+        return False
+
     bio_links: List[str] = []
     bio_violated = False
     if need_bio and snapshot.bio_available and snapshot.bio_text:
@@ -2772,6 +2795,35 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
         message.sender_chat and int(message.sender_chat.id) == int(chat_id) and int(user.id) == 1087968824
     )
     if user.is_bot and not is_anon_group_sender:
+        if (
+            getattr(bot, "id", None) != user.id
+            and has_any_active_media_rule(settings)
+            and (
+                getattr(message, "guest_bot_caller_user", None)
+                or getattr(message, "guest_bot_caller_chat", None)
+                or getattr(message, "guest_query_id", None)
+                or getattr(message, "giveaway", None)
+                or getattr(message, "giveaway_winners", None)
+                or getattr(message, "giveaway_created", None)
+                or getattr(message, "giveaway_completed", None)
+                or getattr(message, "invoice", None)
+                or getattr(message, "successful_payment", None)
+                or getattr(message, "refunded_payment", None)
+            )
+        ):
+            await evaluate_and_enforce_media_block(
+                message=message,
+                bot=bot,
+                settings=settings,
+                is_admin=False,
+                is_exempt_media=False,
+                coordinator=MEDIA_COORDINATOR,
+                warn_fn=issue_warn_and_notify,
+                audit_fn=DatabaseService.log_moderation_background,
+                metrics_dict=METRICS,
+                format_duration_fn=format_duration,
+                is_edited=False,
+            )
         return
     _record_group_activity(chat_id, getattr(message.chat, "title", None))
 
@@ -2877,35 +2929,24 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
             else:
                 DUPLICATE_CACHE[chat_id][user.id] = [content_sig, 1, now_mono]
 
-    # 5. Media Type Interceptions
-    if not is_admin:
-        media_violation = False
-        if settings.get("block_sticker") and message.sticker:
-            media_violation = True
-        elif settings.get("block_animation") and message.animation:
-            media_violation = True
-        elif settings.get("block_document") and message.document:
-            media_violation = True
-        elif settings.get("block_audio") and message.audio:
-            media_violation = True
-        elif settings.get("block_voice") and message.voice:
-            media_violation = True
-        elif settings.get("block_photo") and message.photo:
-            media_violation = True
-        elif settings.get("block_video") and message.video:
-            media_violation = True
-
-        if media_violation:
-            # Check RAM exemption cache only when a media filter actually triggered
-            ex_media = await get_profile_exemption_cached(chat_id, user.id)
-            if ex_media.get("exempt_media"):
-                media_violation = False
-
-        if media_violation:
-            METRICS["violations_handled"] += 1
-            await wipe_trigger(message)
-            if settings.get("media_action") == "warn":
-                await issue_warn_and_notify(bot, chat_id, user, bot.id, "Sent blocked media")
+    # 5. Advanced 29-Category Media Block Interceptions
+    if not is_admin and has_any_active_media_rule(settings):
+        ex_media = await get_profile_exemption_cached(chat_id, user.id)
+        is_exempt_media = bool(ex_media.get("exempt_media"))
+        acted_media = await evaluate_and_enforce_media_block(
+            message=message,
+            bot=bot,
+            settings=settings,
+            is_admin=False,
+            is_exempt_media=is_exempt_media,
+            coordinator=MEDIA_COORDINATOR,
+            warn_fn=issue_warn_and_notify,
+            audit_fn=DatabaseService.log_moderation_background,
+            metrics_dict=METRICS,
+            format_duration_fn=format_duration,
+            is_edited=False,
+        )
+        if acted_media:
             return
 
     # 6. Link Interceptions (check BOTH message.entities and message.caption_entities so /free never exempts links!)
@@ -3040,6 +3081,36 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
     if raw_text and settings.get("admin_alert_enabled", True):
         if RE_ADMIN_MENTION_TRIG.search(raw_text):
             await trigger_admins_mention(bot, message, reason=raw_text)
+
+
+@router.edited_message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def edited_message_media_interceptor(message: Message, bot: Bot) -> None:
+    """Evaluates edited group messages against Media Block rules with live-location/poll/checklist dedup."""
+    if not message.chat or not message.from_user:
+        return
+    chat_id = message.chat.id
+    user = message.from_user
+    if user.is_bot or int(user.id) == 1087968824:
+        return
+    settings = await ensure_chat_settings_loaded(chat_id)
+    if not has_any_active_media_rule(settings):
+        return
+    if await check_admin_rights(bot, chat_id, user.id):
+        return
+    ex_media = await get_profile_exemption_cached(chat_id, user.id)
+    await evaluate_and_enforce_media_block(
+        message=message,
+        bot=bot,
+        settings=settings,
+        is_admin=False,
+        is_exempt_media=bool(ex_media.get("exempt_media")),
+        coordinator=MEDIA_COORDINATOR,
+        warn_fn=issue_warn_and_notify,
+        audit_fn=DatabaseService.log_moderation_background,
+        metrics_dict=METRICS,
+        format_duration_fn=format_duration,
+        is_edited=True,
+    )
 
 
 @router.message(Command("admins"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
@@ -3387,6 +3458,35 @@ async def handle_kickme(message: Message, bot: Bot) -> None:
         message.sender_chat and int(message.sender_chat.id) == int(chat_id) and int(user.id) == 1087968824
     )
     if user.is_bot and not is_anon_group_sender:
+        if (
+            getattr(bot, "id", None) != user.id
+            and has_any_active_media_rule(settings)
+            and (
+                getattr(message, "guest_bot_caller_user", None)
+                or getattr(message, "guest_bot_caller_chat", None)
+                or getattr(message, "guest_query_id", None)
+                or getattr(message, "giveaway", None)
+                or getattr(message, "giveaway_winners", None)
+                or getattr(message, "giveaway_created", None)
+                or getattr(message, "giveaway_completed", None)
+                or getattr(message, "invoice", None)
+                or getattr(message, "successful_payment", None)
+                or getattr(message, "refunded_payment", None)
+            )
+        ):
+            await evaluate_and_enforce_media_block(
+                message=message,
+                bot=bot,
+                settings=settings,
+                is_admin=False,
+                is_exempt_media=False,
+                coordinator=MEDIA_COORDINATOR,
+                warn_fn=issue_warn_and_notify,
+                audit_fn=DatabaseService.log_moderation_background,
+                metrics_dict=METRICS,
+                format_duration_fn=format_duration,
+                is_edited=False,
+            )
         return
     _record_group_activity(chat_id, getattr(message.chat, "title", None))
 
@@ -5902,47 +6002,13 @@ def format_links_text(chat_title: str, s: Dict[str, Any]) -> str:
     )
 
 
-def generate_media_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+def generate_media_keyboard(chat_id: int, is_dm: bool = False, page: int = 1) -> InlineKeyboardMarkup:
     s = CHAT_SETTINGS[chat_id]
-    def b(key: str) -> str:
-        return "❌" if s.get(key) else "✅"
-    m_action = s.get("media_action", "delete").upper()
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=f"🎭 Stickers: {b('block_sticker')}", callback_data=f"set:media_sticker:{chat_id}"),
-            InlineKeyboardButton(text=f"🎞️ GIFs: {b('block_animation')}", callback_data=f"set:media_animation:{chat_id}"),
-        ],
-        [
-            InlineKeyboardButton(text=f"📁 Docs: {b('block_document')}", callback_data=f"set:media_document:{chat_id}"),
-            InlineKeyboardButton(text=f"🎙️ Voice: {b('block_voice')}", callback_data=f"set:media_voice:{chat_id}"),
-        ],
-        [
-            InlineKeyboardButton(text=f"🎵 Audio: {b('block_audio')}", callback_data=f"set:media_audio:{chat_id}"),
-            InlineKeyboardButton(text=f"🖼️ Photos: {b('block_photo')}", callback_data=f"set:media_photo:{chat_id}"),
-        ],
-        [
-            InlineKeyboardButton(text=f"🎥 Videos: {b('block_video')}", callback_data=f"set:media_video:{chat_id}"),
-            InlineKeyboardButton(text=f"🔨 Action: {m_action}", callback_data=f"set:media_action:{chat_id}"),
-        ],
-        [
-            InlineKeyboardButton(text="⬅️ Back to Settings", callback_data=f"set:menu:main:{chat_id}")
-        ]
-    ])
+    return generate_media_block_keyboard(chat_id, s, page=page, is_dm=is_dm)
 
 
-def format_media_text(chat_title: str, s: Dict[str, Any]) -> str:
-    def b(key: str) -> str:
-        return "<code>Blocked</code>" if s.get(key) else "<i>Allowed</i>"
-    return (
-        f"🎭 <b>MEDIA PERMISSIONS & FILTERS</b>\n"
-        f"Group: <code>{chat_title}</code>\n\n"
-        f"• <b>Stickers:</b> {b('block_sticker')} | <b>GIFs:</b> {b('block_animation')}\n"
-        f"• <b>Documents:</b> {b('block_document')} | <b>Voice:</b> {b('block_voice')}\n"
-        f"• <b>Audio MP3:</b> {b('block_audio')} | <b>Photos:</b> {b('block_photo')}\n"
-        f"• <b>Videos:</b> {b('block_video')}\n"
-        f"• <b>Violation Action:</b> <code>{s.get('media_action', 'delete').upper()}</code> (DELETE ONLY or DELETE + WARN)\n\n"
-        f"<i>Tap buttons below to toggle restrictions for regular members:</i>"
-    )
+def format_media_text(chat_title: str, s: Dict[str, Any], page: int = 1) -> str:
+    return format_media_block_text(chat_title, s, page=page)
 
 
 def generate_excepted_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
@@ -6839,6 +6905,12 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             await query.answer()
             return
         subname = "admsel"
+    elif action == "mb":
+        try:
+            chat_id = int(parts[3])
+        except (ValueError, IndexError):
+            await query.answer()
+            return
     elif action in ("setlen", "setwarndur", "setwarnexp"):
         # format: prefix:setlen:<val>:<chat_id> | prefix:setwarndur:<sec>:<chat_id> | prefix:setwarnexp:<sec>:<chat_id>
         try:
@@ -6960,6 +7032,22 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         except Exception:
             pass
         await query.answer()
+        return
+
+    # 4A. Advanced 29-Category Media Block Navigation & Rule Updates
+    if action == "mb":
+        await handle_media_block_callback(
+            query=query,
+            bot=bot,
+            chat_id=chat_id,
+            parts=parts,
+            settings=s,
+            chat_title=chat_title,
+            is_dm=is_dm,
+            persist_atomic_fn=DatabaseService.update_media_rule_atomic,
+            pending_input_map=PENDING_CUSTOM_INPUT,
+            dm_sender=send_or_replace_dm_settings,
+        )
         return
 
     # 4B. Default Promote Permissions Toggle & Presets
@@ -8038,30 +8126,28 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         s["link_action"] = "warn" if s.get("link_action", "delete") == "delete" else "delete"
         await query.answer(f"Link Action: {s['link_action'].upper()}")
 
-    # 13. Legacy Media Actions
-    elif action == "media_sticker":
-        s["block_sticker"] = not s.get("block_sticker", False)
-        await query.answer(f"Stickers: {'Blocked' if s['block_sticker'] else 'Allowed'}")
-    elif action == "media_animation":
-        s["block_animation"] = not s.get("block_animation", False)
-        await query.answer(f"GIFs: {'Blocked' if s['block_animation'] else 'Allowed'}")
-    elif action == "media_document":
-        s["block_document"] = not s.get("block_document", False)
-        await query.answer(f"Documents: {'Blocked' if s['block_document'] else 'Allowed'}")
-    elif action == "media_voice":
-        s["block_voice"] = not s.get("block_voice", False)
-        await query.answer(f"Voice Notes: {'Blocked' if s['block_voice'] else 'Allowed'}")
-    elif action == "media_audio":
-        s["block_audio"] = not s.get("block_audio", False)
-        await query.answer(f"Audio: {'Blocked' if s['block_audio'] else 'Allowed'}")
-    elif action == "media_photo":
-        s["block_photo"] = not s.get("block_photo", False)
-        await query.answer(f"Photos: {'Blocked' if s['block_photo'] else 'Allowed'}")
-    elif action == "media_video":
-        s["block_video"] = not s.get("block_video", False)
-        await query.answer(f"Videos: {'Blocked' if s['block_video'] else 'Allowed'}")
+    # 13. Legacy Media Actions (kept synced with media_rules for older inline keyboards)
+    elif action in ("media_sticker", "media_animation", "media_document", "media_voice", "media_audio", "media_photo", "media_video"):
+        leg_map = {
+            "media_sticker": ("sticker", "Stickers"),
+            "media_animation": ("gif", "GIFs"),
+            "media_document": ("file", "Documents"),
+            "media_voice": ("voice", "Voice Notes"),
+            "media_audio": ("audio", "Audio"),
+            "media_photo": ("photo", "Photos"),
+            "media_video": ("video", "Videos"),
+        }
+        cat_key, disp_lbl = leg_map[action]
+        upd = toggle_category_delete(s, cat_key)
+        await query.answer(f"{disp_lbl}: {'Blocked' if upd['delete'] else 'Allowed'}")
     elif action == "media_action":
         s["media_action"] = "warn" if s.get("media_action", "delete") == "delete" else "delete"
+        new_p = "warn" if s["media_action"] == "warn" else "off"
+        for lk in ("sticker", "gif", "file", "voice", "audio", "photo", "video"):
+            cur_r = get_normalized_media_rules(s).get(lk, {})
+            if cur_r.get("delete") or cur_r.get("punishment") in ("off", "warn"):
+                if cur_r.get("delete") or cur_r.get("punishment") == "warn":
+                    set_category_punishment(s, lk, new_p)
         await query.answer(f"Media Action: {s['media_action'].upper()}")
 
     # 14. Legacy Excepted Actions
@@ -8085,8 +8171,8 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         text = format_links_text(chat_title, s)
         kb = generate_links_keyboard(chat_id, is_dm=is_dm)
     elif action.startswith("media_"):
-        text = format_media_text(chat_title, s)
-        kb = generate_media_keyboard(chat_id, is_dm=is_dm)
+        text = format_media_block_text(chat_title, s, page=2)
+        kb = generate_media_block_keyboard(chat_id, s, page=2, is_dm=is_dm)
     elif action.startswith("excepted_"):
         text = format_excepted_text(chat_title, s)
         kb = generate_excepted_keyboard(chat_id, is_dm=is_dm)
@@ -8768,6 +8854,24 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
         if not authorized:
             await send_or_replace_dm_settings(bot, user_id, "❌ You are no longer authorized to manage settings for this group.")
             return
+
+        if subname.startswith("mb_cust"):
+            await ensure_chat_settings_loaded(chat_id)
+            s_mb = CHAT_SETTINGS[chat_id]
+            title_mb = await get_cached_chat_title(bot, chat_id)
+            if await handle_media_block_dm_input(
+                message=message,
+                bot=bot,
+                chat_id=chat_id,
+                subname=subname,
+                settings=s_mb,
+                chat_title=title_mb,
+                pending_input_map=PENDING_CUSTOM_INPUT,
+                persist_atomic_fn=DatabaseService.update_media_rule_atomic,
+                dm_sender=send_or_replace_dm_settings,
+                duration_parser=parse_custom_duration_input,
+            ):
+                return
 
         custom_text = (message.text or "").strip()
         if subname.startswith("repcust:"):
@@ -11138,6 +11242,7 @@ async def resource_optimizer_worker() -> None:
                 for k in [k for k, ts in list(ts_map.items()) if now_ts - ts > 300]:
                     ts_map.pop(k, None)
             MENTION_MANAGER.prune_idle_states(max_entries=1000)
+            MEDIA_COORDINATOR._prune(time.monotonic())
 
             # 6. HARD 500MB RAM CIRCUIT BREAKER TIER CHECKS:
             # NOTE: Never clear WARN_CACHE or CHAT_SETTINGS under memory pressure;
@@ -12060,7 +12165,7 @@ async def main() -> None:
         # Slashes outbound HTTP request headers by >90% to stay well under Render's 5GB limit (<50MB/mo).
         await dp.start_polling(
             bot,
-            allowed_updates=["message", "callback_query", "chat_join_request", "chat_member", "my_chat_member"],
+            allowed_updates=["message", "edited_message", "callback_query", "chat_join_request", "chat_member", "my_chat_member"],
             polling_timeout=50,
             handle_signals=True
         )

@@ -203,6 +203,51 @@ class DatabaseService:
         except Exception as e:
             print(f"[DATABASE ERROR] Failed to persist chat {chat_id} settings: {e}")
 
+    @staticmethod
+    async def update_media_rule_atomic(
+        chat_id: int,
+        chat_title: str,
+        dot_updates: Dict[str, Any],
+        mem_dict: Dict[str, Any],
+    ) -> bool:
+        """
+        Atomically updates only the changed media_rules / duration fields in MongoDB via dot-notation $set.
+        Returns True if persisted cleanly (or running in in-memory mode with no DB), False on DB write failure.
+        """
+        db = get_db()
+        if db is None:
+            return not MongoDBManager.is_connected()
+
+        try:
+            now_dt = datetime.now(timezone.utc)
+            set_payload: Dict[str, Any] = {
+                "metadata.updated_at": now_dt,
+                "chat_title": str(chat_title or f"Chat {chat_id}"),
+            }
+            for k, v in dot_updates.items():
+                set_payload[f"media.{k}"] = v
+                set_payload[f"custom_attributes.{k}"] = v
+
+            res = await db.chat_settings.update_one(
+                {"chat_id": int(chat_id)},
+                {"$set": set_payload},
+            )
+            if getattr(res, "matched_count", 0) == 0:
+                model = ChatSettingsModel.from_in_memory_dict(int(chat_id), chat_title, mem_dict)
+                model.metadata.updated_at = now_dt
+                doc = model.model_dump(mode="json")
+                # Remove overlapping keys from $setOnInsert so a single atomic upsert never conflicts
+                on_insert = {k: v for k, v in doc.items() if k not in ("metadata", "chat_title", "media", "custom_attributes")}
+                await db.chat_settings.update_one(
+                    {"chat_id": int(chat_id)},
+                    {"$set": set_payload, "$setOnInsert": on_insert},
+                    upsert=True,
+                )
+            return True
+        except Exception as e:
+            print(f"[DATABASE ERROR] Atomic media rule update failed for chat {chat_id}: {e}")
+            return False
+
     # --------------------------------------------------------------------------
     # 3. Warnings Persistence
     # --------------------------------------------------------------------------

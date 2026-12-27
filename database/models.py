@@ -62,6 +62,11 @@ class MediaRestrictionSettings(BaseModel):
     block_contact: bool = Field(default=False, description="Block contact vCards")
     block_location: bool = Field(default=False, description="Block location shares")
     media_action: str = Field(default="delete", description="Punishment action: 'delete' or 'warn'")
+    media_rules: Dict[str, Dict[str, Any]] = Field(default_factory=dict, description="Per-category 29-rule media policies")
+    media_mute_duration: int = Field(default=900, ge=0, le=31536000, description="Media Block mute duration in seconds (0=perm)")
+    media_ban_duration: int = Field(default=86400, ge=0, le=31536000, description="Media Block ban duration in seconds (0=perm)")
+    uppercase_min_letters: int = Field(default=8, ge=1, le=200, description="Minimum cased letters to evaluate Uppercase rule")
+    uppercase_min_percent: int = Field(default=70, ge=1, le=100, description="Minimum uppercase percentage threshold")
 
 
 class LinkRestrictionSettings(BaseModel):
@@ -233,6 +238,18 @@ class ChatSettingsModel(BaseModel):
             "block_photo": self.media.block_photo,
             "block_video": self.media.block_video,
             "media_action": getattr(self.media, "media_action", "delete"),
+            "media_rules": {
+                str(k): {
+                    "punishment": str(v.get("punishment", "off")),
+                    "delete": bool(v.get("delete", False)),
+                }
+                for k, v in (getattr(self.media, "media_rules", None) or {}).items()
+                if isinstance(v, dict)
+            },
+            "media_mute_duration": max(0, int(getattr(self.media, "media_mute_duration", 900) or 0)),
+            "media_ban_duration": max(0, int(getattr(self.media, "media_ban_duration", 86400) or 0)),
+            "uppercase_min_letters": max(1, min(200, int(getattr(self.media, "uppercase_min_letters", 8) or 8))),
+            "uppercase_min_percent": max(1, min(100, int(getattr(self.media, "uppercase_min_percent", 70) or 70))),
             "block_links": self.links.block_links,
             "admin_links_block": self.links.admin_links_block,
             "block_channel_links": self.links.block_channel_links,
@@ -310,6 +327,15 @@ class ChatSettingsModel(BaseModel):
         """
         Constructs a full validated ChatSettingsModel from a flat memory dictionary.
         """
+        raw_rules = mem_dict.get("media_rules")
+        clean_rules: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_rules, dict):
+            for k, v in raw_rules.items():
+                if isinstance(v, dict):
+                    clean_rules[str(k)] = {
+                        "punishment": str(v.get("punishment", "off")).lower(),
+                        "delete": bool(v.get("delete", False)),
+                    }
         media = MediaRestrictionSettings(
             block_sticker=mem_dict.get("block_sticker", False),
             block_animation=mem_dict.get("block_animation", False),
@@ -319,6 +345,11 @@ class ChatSettingsModel(BaseModel):
             block_photo=mem_dict.get("block_photo", False),
             block_video=mem_dict.get("block_video", False),
             media_action=mem_dict.get("media_action", "delete"),
+            media_rules=clean_rules,
+            media_mute_duration=max(0, min(31536000, int(mem_dict.get("media_mute_duration", 900) if mem_dict.get("media_mute_duration") is not None else 900))),
+            media_ban_duration=max(0, min(31536000, int(mem_dict.get("media_ban_duration", 86400) if mem_dict.get("media_ban_duration") is not None else 86400))),
+            uppercase_min_letters=max(1, min(200, int(mem_dict.get("uppercase_min_letters", 8) or 8))),
+            uppercase_min_percent=max(1, min(100, int(mem_dict.get("uppercase_min_percent", 70) or 70))),
         )
         links = LinkRestrictionSettings(
             block_links=mem_dict.get("block_links", False),
