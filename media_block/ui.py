@@ -19,12 +19,15 @@ from .catalog import (
     DEFAULT_MUTE_DURATION_SEC,
     MEDIA_BAN_DURATION_PRESETS,
     MEDIA_MUTE_DURATION_PRESETS,
+    MEDIA_TARGET_LABELS,
+    MEDIA_TARGET_MODES,
     PAGE_CATEGORIES,
     PUNISHMENT_ICONS,
     PUNISHMENT_LABELS,
     PUNISHMENT_ORDER,
     get_category_rule,
     get_normalized_media_rules,
+    normalize_media_target,
     set_category_punishment,
     toggle_category_delete,
 )
@@ -89,6 +92,8 @@ def format_media_block_text(chat_title: str, settings: Dict[str, Any], page: int
 
     mute_sec = int(settings.get("media_mute_duration", settings.get("flood_duration", DEFAULT_MUTE_DURATION_SEC)))
     ban_sec = int(settings.get("media_ban_duration", settings.get("warn_duration", DEFAULT_BAN_DURATION_SEC)))
+    target_mode = normalize_media_target(settings.get("media_target", "members"))
+    target_lbl = MEDIA_TARGET_LABELS.get(target_mode, "👥 Members")
 
     lines: List[str] = [
         f"<b>{html.escape(chat_title)}</b>",
@@ -121,7 +126,8 @@ def format_media_block_text(chat_title: str, settings: Dict[str, Any], page: int
     lines.append("")
     lines.append(
         f"⏱️ <i>Mute:</i> <code>{_fmt_duration(mute_sec)}</code> | "
-        f"<i>Ban:</i> <code>{_fmt_duration(ban_sec)}</code>"
+        f"<i>Ban:</i> <code>{_fmt_duration(ban_sec)}</code> | "
+        f"<i>Target:</i> <code>{target_lbl}</code>"
     )
     return "\n".join(lines)
 
@@ -188,6 +194,20 @@ def generate_media_block_keyboard(
             )
         )
     rows.append(nav_row)
+
+    # Target scope selector: 👥 Members | 🛡️ Admins | 🌐 Both
+    cur_target = normalize_media_target(settings.get("media_target", "members"))
+    rows.append(
+        [
+            _make_btn(
+                MEDIA_TARGET_LABELS[m],
+                f"{prefix}mb:scope:{chat_id}:{page_num}:{m}",
+                style="success" if cur_target == m else None,
+                force_default_style=force_default_style,
+            )
+            for m in MEDIA_TARGET_MODES
+        ]
+    )
 
     # Bottom bar: Back | Mute/Ban Duration
     rows.append(
@@ -455,7 +475,14 @@ async def handle_media_block_callback(
         if subop == "pun":
             new_pun = parts[6] if len(parts) > 6 else "off"
             if new_pun == cur["punishment"]:
-                await query.answer(f"{spec.icon} {spec.label}: already {PUNISHMENT_LABELS.get(new_pun, new_pun)}")
+                if new_pun == "off" and cur["delete"]:
+                    await query.answer(
+                        f"{spec.icon} {spec.label} punishment is already ☑️ Off.\n"
+                        "Tap the green 🗑️ button on the right to turn OFF deletion.",
+                        show_alert=True,
+                    )
+                else:
+                    await query.answer(f"{spec.icon} {spec.label}: already {PUNISHMENT_LABELS.get(new_pun, new_pun)}")
                 return
             updated_rule = set_category_punishment(settings, key, new_pun)
             toast = f"{spec.icon} {spec.label} → {PUNISHMENT_LABELS.get(updated_rule['punishment'], updated_rule['punishment'])}"
@@ -484,6 +511,31 @@ async def handle_media_block_callback(
             ),
         )
         await query.answer(toast)
+        return
+
+    if subop == "scope":
+        raw_target = parts[5] if len(parts) > 5 else "members"
+        new_target = normalize_media_target(raw_target)
+        cur_target = normalize_media_target(settings.get("media_target", "members"))
+        if new_target == cur_target:
+            await query.answer(f"Media Block Target: already {MEDIA_TARGET_LABELS[cur_target]}")
+            return
+        old_fields = {"media_target": settings.get("media_target")}
+        settings["media_target"] = new_target
+        ok = await persist_atomic_fn(chat_id, chat_title, {"media_target": new_target}, settings)
+        if not ok:
+            _rollback_fields(settings, old_fields)
+            await query.answer("❌ Failed to save target scope to database.", show_alert=True)
+            return
+        text = format_media_block_text(chat_title, settings, page=page)
+        await _edit_with_style_fallback(
+            query,
+            text,
+            lambda fallback: generate_media_block_keyboard(
+                chat_id, settings, page=page, is_dm=is_dm, force_default_style=fallback
+            ),
+        )
+        await query.answer(f"Media Block Target → {MEDIA_TARGET_LABELS[new_target]}")
         return
 
     if subop == "dur":

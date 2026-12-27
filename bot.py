@@ -117,6 +117,7 @@ from media_block import (
     has_any_active_media_rule,
     resolve_overlapping_rules,
     set_category_punishment,
+    should_apply_media_target,
     toggle_category_delete,
 )
 
@@ -159,6 +160,7 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "media_rules": {},
     "media_mute_duration": 900,
     "media_ban_duration": 86400,
+    "media_target": "members",
     "uppercase_min_letters": 8,
     "uppercase_min_percent": 70,
     # Link filters
@@ -233,9 +235,11 @@ DEFAULT_CHAT_CONFIG: Dict[str, Any] = {
     "admin_alert_pm": True,
     "admins_skip_anonymous": False,
     "admins_skip_owner": False,
-    # Blocks / Blacklist
+    # Blocks / Blacklist & Inline Bot Blocklist
     "blacklist_enabled": True,
     "blacklisted_users": [],
+    "inline_bot_blocklist": [],
+    "auto_delete_inline_bots": False,
     # NSFW / Porn Filter
     "block_porn": False,
     "porn_action": "delete",   # 'delete', 'warn', 'mute'
@@ -2865,6 +2869,11 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
 
     is_admin = await check_admin_rights(bot, chat_id, user.id)
 
+    # 0B. Inline Bot Blocklist (/addblocklist inline:@Bot) & Auto-Delete Inline (/delinline)
+    # Applies to regular members AND group admins; strictly exempts Group Owner and Anonymous Admins.
+    if await _check_and_wipe_inline_bot(message, bot, settings):
+        return
+
     # 1. Blacklist Check
     if not is_admin and settings.get("blacklist_enabled", True):
         if user.id in settings.get("blacklisted_users", []):
@@ -2952,14 +2961,14 @@ async def message_media_and_link_interceptor(message: Message, bot: Bot) -> None
                 DUPLICATE_CACHE[chat_id][user.id] = [content_sig, 1, now_mono]
 
     # 5. Advanced 29-Category Media Block Interceptions
-    if not is_admin and has_any_active_media_rule(settings):
+    if should_apply_media_target(settings, is_admin) and has_any_active_media_rule(settings):
         ex_media = await get_profile_exemption_cached(chat_id, user.id)
         is_exempt_media = bool(ex_media.get("exempt_media"))
         acted_media = await evaluate_and_enforce_media_block(
             message=message,
             bot=bot,
             settings=settings,
-            is_admin=False,
+            is_admin=is_admin,
             is_exempt_media=is_exempt_media,
             coordinator=MEDIA_COORDINATOR,
             warn_fn=issue_warn_and_notify,
@@ -3115,16 +3124,19 @@ async def edited_message_media_interceptor(message: Message, bot: Bot) -> None:
     if user.is_bot or int(user.id) == 1087968824:
         return
     settings = await ensure_chat_settings_loaded(chat_id)
+    if await _check_and_wipe_inline_bot(message, bot, settings):
+        return
     if not has_any_active_media_rule(settings):
         return
-    if await check_admin_rights(bot, chat_id, user.id):
+    is_admin = await check_admin_rights(bot, chat_id, user.id)
+    if not should_apply_media_target(settings, is_admin):
         return
     ex_media = await get_profile_exemption_cached(chat_id, user.id)
     await evaluate_and_enforce_media_block(
         message=message,
         bot=bot,
         settings=settings,
-        is_admin=False,
+        is_admin=is_admin,
         is_exempt_media=bool(ex_media.get("exempt_media")),
         coordinator=MEDIA_COORDINATOR,
         warn_fn=issue_warn_and_notify,
@@ -4683,13 +4695,20 @@ def generate_admincall_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyb
 def format_blocks_text(chat_title: str, s: Dict[str, Any]) -> str:
     st = "🟢 Enabled" if s.get("blacklist_enabled", True) else "🔴 Disabled"
     cnt = len(s.get("blacklisted_users", []))
+    inl_st = "🟢 ON" if s.get("auto_delete_inline_bots") else "⚪ OFF"
+    inl_list = s.get("inline_bot_blocklist", []) or []
+    inl_preview = ", ".join(f"<code>@{html.escape(x)}</code>" for x in inl_list[:8]) if inl_list else "<i>None</i>"
+    if len(inl_list) > 8:
+        inl_preview += f" <i>(+{len(inl_list) - 8} more)</i>"
     return (
         "<b>Manager</b>\n"
-        "🔐 <b>User Blocks & Blacklists</b>\n"
-        "Automatically ban violators listed on the group blacklist.\n\n"
-        f"<b>Protection Status:</b> {st}\n"
-        f"<b>Blacklisted Users:</b> <code>{cnt}</code>\n\n"
-        "<i>Use /ban &lt;user&gt; to ban and add users to the blacklist.</i>"
+        "🔐 <b>User Blocks &amp; Inline Bot Blocklist</b>\n"
+        "Automatically ban blacklisted users and delete blocked inline bot messages "
+        "(applies to members &amp; admins; Owner &amp; Anonymous Admins exempt).\n\n"
+        f"• <b>User Blacklist:</b> {st} (<code>{cnt}</code>)\n"
+        f"• <b>Auto-Delete All Inline Bots:</b> {inl_st} (<code>/delinline</code>)\n"
+        f"• <b>Blocked Inline Bots ({len(inl_list)}):</b> {inl_preview}\n\n"
+        "<i>Use <code>/addblocklist inline:@Bot</code> &amp; <code>/removeblocklist inline</code>.</i>"
     )
 
 
@@ -4697,8 +4716,10 @@ def generate_blocks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
     prefix = "dm:" if is_dm else "set:"
     s = CHAT_SETTINGS[chat_id]
     st = "🟢 ON" if s.get("blacklist_enabled", True) else "⚪ OFF"
+    inl_st = "🟢 ON" if s.get("auto_delete_inline_bots") else "⚪ OFF"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🛡️ Blacklist: {st}", callback_data=f"{prefix}toggle:blacklist_enabled:{chat_id}:blocks")],
+        [InlineKeyboardButton(text=f"🤖 Auto-Delete Inline: {inl_st}", callback_data=f"{prefix}toggle:auto_delete_inline_bots:{chat_id}:blocks")],
         [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")],
     ])
 
@@ -8606,6 +8627,291 @@ async def handle_setgoodbye(message: Message, command: CommandObject, bot: Bot) 
     await message.answer("✅ <b>Goodbye message updated and enabled!</b>", parse_mode=ParseMode.HTML)
 
 
+async def _check_and_wipe_inline_bot(
+    message: Message,
+    bot: Bot,
+    settings: Dict[str, Any],
+) -> bool:
+    """
+    Deletes via_bot inline messages matching inline_bot_blocklist OR when auto_delete_inline_bots is ON.
+    Applies to regular members and regular group admins; strictly exempts Group Owner and Anonymous Admins.
+    """
+    via_bot = getattr(message, "via_bot", None)
+    if via_bot is None:
+        return False
+
+    auto_del_all = bool(settings.get("auto_delete_inline_bots", False))
+    blocklist_raw = settings.get("inline_bot_blocklist") or []
+    if not auto_del_all and not blocklist_raw:
+        return False
+
+    user = getattr(message, "from_user", None)
+    chat_id = int(message.chat.id)
+    bot_id = getattr(bot, "id", None)
+    if not user or (bot_id and int(user.id) == int(bot_id)):
+        return False
+
+    sender_chat_id = message.sender_chat.id if getattr(message, "sender_chat", None) else None
+    if sender_chat_id is not None and int(sender_chat_id) == chat_id and int(user.id) == 1087968824:
+        return False
+
+    matched = auto_del_all
+    if not matched:
+        vb_uname = (getattr(via_bot, "username", None) or "").strip().lstrip("@").lower()
+        vb_id = str(getattr(via_bot, "id", "") or "")
+        normalized_bl = {str(x).strip().lstrip("@").lower() for x in blocklist_raw if str(x).strip()}
+        if (vb_uname and vb_uname in normalized_bl) or (vb_id and vb_id in normalized_bl):
+            matched = True
+
+    if not matched:
+        return False
+
+    # Enforce exemption ONLY for Group Owner and Anonymous Admins (applies to regular admins & members)
+    tg_role, _, _ = await AUTH_SERVICE.get_telegram_role(
+        bot, chat_id, int(user.id), sender_chat_id=sender_chat_id
+    )
+    if tg_role in ("owner", "anon_admin"):
+        return False
+
+    METRICS["violations_handled"] += 1
+    await wipe_trigger(message)
+    return True
+
+
+def _parse_inline_blocklist_targets(args_str: str, reply_msg: Optional[Message] = None) -> Tuple[bool, bool, List[str]]:
+    """
+    Parses /addblocklist & /removeblocklist arguments for `inline:@Bot` / `inline` syntax.
+    Returns (is_inline_scope, target_all_inline, normalized_bot_keys).
+    """
+    cleaned = (args_str or "").strip()
+    if not cleaned:
+        if reply_msg and getattr(reply_msg, "via_bot", None):
+            vb = reply_msg.via_bot
+            key = (getattr(vb, "username", None) or str(getattr(vb, "id", "") or "")).strip().lstrip("@").lower()
+            if key:
+                return True, False, [key]
+        return False, False, []
+
+    tokens = [t.strip() for t in re.split(r"[\s,]+", cleaned) if t.strip()]
+    targets: List[str] = []
+    target_all = False
+    has_inline_prefix = False
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in ("inline", "inline:"):
+            has_inline_prefix = True
+            if i + 1 < len(tokens):
+                nxt = tokens[i + 1].strip()
+                nxt_low = nxt.lower().lstrip("@")
+                if nxt_low in ("all", "*"):
+                    target_all = True
+                elif nxt_low:
+                    targets.append(nxt_low)
+                i += 2
+                continue
+            target_all = True
+        elif low.startswith("inline:"):
+            has_inline_prefix = True
+            val = tok.split(":", 1)[1].strip().lstrip("@").lower()
+            if val in ("all", "*"):
+                target_all = True
+            elif val:
+                targets.append(val)
+        elif low.startswith("@") or re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{2,}bot", low) or low.isdigit():
+            targets.append(low.lstrip("@"))
+        i += 1
+
+    if not targets and has_inline_prefix and reply_msg and getattr(reply_msg, "via_bot", None):
+        vb = reply_msg.via_bot
+        key = (getattr(vb, "username", None) or str(getattr(vb, "id", "") or "")).strip().lstrip("@").lower()
+        if key:
+            target_all = False
+            targets.append(key)
+
+    return (has_inline_prefix or bool(targets)), target_all, targets
+
+
+@router.message(Command("addblocklist", ignore_case=True))
+async def handle_addblocklist(message: Message, command: CommandObject, bot: Bot) -> None:
+    """Blocks specific inline bots via `/addblocklist inline:@PsstRobot` (exempts Owner & Anonymous Admin)."""
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(message, "❌ Only authorized admins can manage the group blocklist.")
+        return
+
+    await wipe_trigger(message)
+    settings = await ensure_chat_settings_loaded(chat_id)
+    args = command.args if command and command.args else ""
+    is_inl, target_all, targets = _parse_inline_blocklist_targets(args, message.reply_to_message)
+    if not is_inl or (not target_all and not targets):
+        await send_ephemeral(
+            message,
+            "⚠️ <b>Usage:</b> <code>/addblocklist inline:@PsstRobot</code>\n"
+            "Or use <code>/delinline</code> to auto-delete all inline bot messages.",
+        )
+        return
+
+    chat_title = await get_cached_chat_title(bot, chat_id)
+    if target_all and not targets:
+        settings["auto_delete_inline_bots"] = True
+        DatabaseService.save_settings_background(chat_id, chat_title, settings)
+        await message.answer(
+            "🤖 <b>Auto-Delete Inline Bots:</b> 🟢 <b>ON</b>\n"
+            "<i>Inline messages from all bots will be deleted for members &amp; admins (Owner &amp; Anonymous Admins exempt).</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    bl = list(settings.get("inline_bot_blocklist") or [])
+    existing = {str(x).strip().lstrip("@").lower() for x in bl if str(x).strip()}
+    added: List[str] = []
+    for t in targets:
+        if t not in existing:
+            bl.append(t)
+            existing.add(t)
+            added.append(t)
+    settings["inline_bot_blocklist"] = bl
+    DatabaseService.save_settings_background(chat_id, chat_title, settings)
+
+    if added:
+        added_fmt = ", ".join(f"<code>@{html.escape(x)}</code>" for x in added)
+        await message.answer(
+            f"✅ Added {added_fmt} to inline bot blocklist.\n"
+            "<i>Applies to members &amp; admins (Group Owner &amp; Anonymous Admins exempt).</i>",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await message.answer("ℹ️ That inline bot is already on the blocklist.", parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("removeblocklist", ignore_case=True))
+async def handle_removeblocklist(message: Message, command: CommandObject, bot: Bot) -> None:
+    """Removes one inline bot (`/removeblocklist inline:@Bot`) or clears all (`/removeblocklist inline`)."""
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(message, "❌ Only authorized admins can manage the group blocklist.")
+        return
+
+    await wipe_trigger(message)
+    settings = await ensure_chat_settings_loaded(chat_id)
+    args = command.args if command and command.args else ""
+    is_inl, target_all, targets = _parse_inline_blocklist_targets(args, message.reply_to_message)
+    if not is_inl:
+        await send_ephemeral(
+            message,
+            "⚠️ <b>Usage:</b>\n"
+            "• <code>/removeblocklist inline:@PsstRobot</code> — remove one inline bot\n"
+            "• <code>/removeblocklist inline</code> — clear all inline bot blocks",
+        )
+        return
+
+    chat_title = await get_cached_chat_title(bot, chat_id)
+    bl = [str(x).strip().lstrip("@").lower() for x in (settings.get("inline_bot_blocklist") or []) if str(x).strip()]
+
+    if target_all and not targets:
+        cleared_cnt = len(bl)
+        was_auto = bool(settings.get("auto_delete_inline_bots", False))
+        settings["inline_bot_blocklist"] = []
+        settings["auto_delete_inline_bots"] = False
+        DatabaseService.save_settings_background(chat_id, chat_title, settings)
+        if cleared_cnt > 0 or was_auto:
+            await message.answer(
+                f"🗑️ Cleared inline bot blocklist (<code>{cleared_cnt}</code> bot(s)) and disabled auto-delete inline.",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            await message.answer("ℹ️ Inline bot blocklist is already empty.", parse_mode=ParseMode.HTML)
+        return
+
+    rem_set = set(targets)
+    new_bl = [x for x in bl if x not in rem_set]
+    removed = [x for x in targets if x in bl]
+    settings["inline_bot_blocklist"] = new_bl
+    DatabaseService.save_settings_background(chat_id, chat_title, settings)
+
+    if removed:
+        rem_fmt = ", ".join(f"<code>@{html.escape(x)}</code>" for x in removed)
+        await message.answer(f"✅ Removed {rem_fmt} from inline bot blocklist.", parse_mode=ParseMode.HTML)
+    else:
+        await message.answer("ℹ️ That inline bot was not in the blocklist.", parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("blocklist", ignore_case=True))
+async def handle_blocklist_view(message: Message, bot: Bot) -> None:
+    """Displays the group's inline bot blocklist and auto-delete inline status."""
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await is_user_admin(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(message, "⚠️ Only administrators can view the blocklist.")
+        return
+
+    await wipe_trigger(message)
+    settings = await ensure_chat_settings_loaded(chat_id)
+    auto_on = bool(settings.get("auto_delete_inline_bots", False))
+    bl = [str(x).strip().lstrip("@").lower() for x in (settings.get("inline_bot_blocklist") or []) if str(x).strip()]
+    items = "\n".join(f"• <code>@{html.escape(x)}</code>" for x in bl[:50]) if bl else "<i>None</i>"
+    await message.answer(
+        "🤖 <b>Inline Bot Blocklist</b>\n"
+        f"• <b>Auto-Delete All Inline Bots:</b> {'🟢 ON' if auto_on else '⚪ OFF'} (<code>/delinline</code>)\n"
+        f"• <b>Exempt:</b> Group Owner &amp; Anonymous Admins\n\n"
+        f"<b>Blocked Inline Bots ({len(bl)}):</b>\n{items}",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@router.message(Command("delinline", "autodelinline", "inlineblock", ignore_case=True))
+async def handle_delinline(message: Message, command: CommandObject, bot: Bot) -> None:
+    """Toggles or sets auto-deletion of all inline bot (`via_bot`) messages (Members & Admins; Owner/Anon exempt)."""
+    if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    chat_id = message.chat.id
+    user_id = message.from_user.id if message.from_user else 0
+    sender_chat_id = message.sender_chat.id if message.sender_chat else None
+    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(message, "❌ Only authorized admins can configure inline bot auto-delete.")
+        return
+
+    await wipe_trigger(message)
+    settings = await ensure_chat_settings_loaded(chat_id)
+    arg = (command.args or "").strip().lower() if command and command.args else ""
+    if arg in ("on", "enable", "enabled", "true", "1", "yes"):
+        new_val = True
+    elif arg in ("off", "disable", "disabled", "false", "0", "no"):
+        new_val = False
+    elif not arg:
+        new_val = not bool(settings.get("auto_delete_inline_bots", False))
+    else:
+        await send_ephemeral(message, "⚠️ Usage: <code>/delinline [on|off]</code>")
+        return
+
+    settings["auto_delete_inline_bots"] = new_val
+    chat_title = await get_cached_chat_title(bot, chat_id)
+    DatabaseService.save_settings_background(chat_id, chat_title, settings)
+    await message.answer(
+        f"🤖 <b>Auto-Delete Inline Bots:</b> {'🟢 <b>ON</b>' if new_val else '⚪ <b>OFF</b>'}\n"
+        + (
+            "<i>All via-bot inline messages from members &amp; regular admins will be auto-deleted (Owner &amp; Anonymous Admins exempt).</i>"
+            if new_val
+            else "<i>Automatic deletion of all inline bot messages is now disabled (specific /addblocklist entries still apply if set).</i>"
+        ),
+        parse_mode=ParseMode.HTML,
+    )
+
+
 @router.message(Command("addword"))
 async def handle_addword(message: Message, command: CommandObject, bot: Bot) -> None:
     """Adds a prohibited word to the banned words filter."""
@@ -9816,6 +10122,10 @@ async def handle_help(message: Message, bot: Bot) -> None:
         "• <code>/words</code> - List prohibited banned words\n"
         "• <code>/addword &lt;word&gt;</code> - Add word to prohibited list\n"
         "• <code>/delword &lt;word&gt;</code> - Remove word from prohibited list\n"
+        "• <code>/addblocklist inline:@Bot</code> - Block specific inline bot (members &amp; admins; Owner/Anon exempt)\n"
+        "• <code>/removeblocklist inline[:@Bot]</code> - Unblock specific bot or clear all inline blocks\n"
+        "• <code>/delinline [on|off]</code> - Auto-delete all inline bot messages (Owner/Anon exempt)\n"
+        "• <code>/blocklist</code> - View inline bot blocklist status\n"
         "• <code>/filters</code> - List active custom keyword filters\n"
         "• <code>/filter &lt;word&gt; &lt;reply&gt;</code> - Add custom keyword filter\n"
         "• <code>/stop &lt;word&gt;</code> - Remove custom keyword filter\n"
@@ -10980,6 +11290,10 @@ async def setup_bot_commands(bot: Bot) -> None:
         BotCommand(command="words", description="List prohibited words"),
         BotCommand(command="addword", description="Add banned word"),
         BotCommand(command="delword", description="Remove banned word"),
+        BotCommand(command="addblocklist", description="Block inline bot (e.g. inline:@Bot)"),
+        BotCommand(command="removeblocklist", description="Unblock inline bot or clear inline list"),
+        BotCommand(command="delinline", description="Auto-delete all inline bot messages"),
+        BotCommand(command="blocklist", description="View inline bot blocklist"),
         BotCommand(command="filters", description="List personal keyword filters"),
         BotCommand(command="filter", description="Add keyword reply filter"),
         BotCommand(command="stop", description="Remove keyword filter"),

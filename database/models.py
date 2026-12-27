@@ -65,6 +65,9 @@ class MediaRestrictionSettings(BaseModel):
     media_rules: Dict[str, Dict[str, Any]] = Field(default_factory=dict, description="Per-category 29-rule media policies")
     media_mute_duration: int = Field(default=900, ge=0, le=31536000, description="Media Block mute duration in seconds (0=perm)")
     media_ban_duration: int = Field(default=86400, ge=0, le=31536000, description="Media Block ban duration in seconds (0=perm)")
+    media_target: str = Field(default="members", description="Media Block target scope: 'members', 'admins', or 'both'")
+    inline_bot_blocklist: List[str] = Field(default_factory=list, description="Blocked @inlinebot usernames or IDs")
+    auto_delete_inline_bots: bool = Field(default=False, description="Auto-delete all via_bot inline messages (except Owner/Anon)")
     uppercase_min_letters: int = Field(default=8, ge=1, le=200, description="Minimum cased letters to evaluate Uppercase rule")
     uppercase_min_percent: int = Field(default=70, ge=1, le=100, description="Minimum uppercase percentage threshold")
 
@@ -248,6 +251,9 @@ class ChatSettingsModel(BaseModel):
             },
             "media_mute_duration": max(0, int(getattr(self.media, "media_mute_duration", 900) or 0)),
             "media_ban_duration": max(0, int(getattr(self.media, "media_ban_duration", 86400) or 0)),
+            "media_target": str(getattr(self.media, "media_target", "members") or "members").lower(),
+            "inline_bot_blocklist": [str(x).strip().lstrip("@").lower() for x in (getattr(self.media, "inline_bot_blocklist", None) or []) if str(x).strip()],
+            "auto_delete_inline_bots": bool(getattr(self.media, "auto_delete_inline_bots", False)),
             "uppercase_min_letters": max(1, min(200, int(getattr(self.media, "uppercase_min_letters", 8) or 8))),
             "uppercase_min_percent": max(1, min(100, int(getattr(self.media, "uppercase_min_percent", 70) or 70))),
             "block_links": self.links.block_links,
@@ -348,6 +354,9 @@ class ChatSettingsModel(BaseModel):
             media_rules=clean_rules,
             media_mute_duration=max(0, min(31536000, int(mem_dict.get("media_mute_duration", 900) if mem_dict.get("media_mute_duration") is not None else 900))),
             media_ban_duration=max(0, min(31536000, int(mem_dict.get("media_ban_duration", 86400) if mem_dict.get("media_ban_duration") is not None else 86400))),
+            media_target=(str(mem_dict.get("media_target", "members") or "members").lower() if str(mem_dict.get("media_target", "members") or "members").lower() in ("members", "admins", "both") else "members"),
+            inline_bot_blocklist=[str(x).strip().lstrip("@").lower() for x in (mem_dict.get("inline_bot_blocklist", []) or []) if str(x).strip()],
+            auto_delete_inline_bots=bool(mem_dict.get("auto_delete_inline_bots", False)),
             uppercase_min_letters=max(1, min(200, int(mem_dict.get("uppercase_min_letters", 8) or 8))),
             uppercase_min_percent=max(1, min(100, int(mem_dict.get("uppercase_min_percent", 70) or 70))),
         )

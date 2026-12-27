@@ -1209,6 +1209,126 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_inline_bot_blocklist_and_delinline_exempts_owner_and_anon_only(self):
+        """Verify /addblocklist inline:@Bot, /removeblocklist inline, and /delinline block members & admins while exempting Owner & Anonymous Admin."""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from aiogram.enums import ChatType
+        from database.models import ChatSettingsModel
+
+        async def _run():
+            chat_id = -100991122334
+            bot.CHAT_SETTINGS.pop(chat_id, None)
+            bot.CHAT_TITLES[chat_id] = "Inline Guard Group"
+
+            mock_bot = MagicMock()
+            mock_bot.id = 888000
+            mock_bot.delete_message = AsyncMock()
+            mock_bot.send_message = AsyncMock()
+
+            def make_cmd_msg(uid=101, sender_chat=None):
+                m = MagicMock()
+                m.chat = SimpleNamespace(id=chat_id, type=ChatType.SUPERGROUP, title="Inline Guard Group")
+                m.from_user = SimpleNamespace(id=uid, full_name=f"User {uid}", username=f"u{uid}", is_bot=False)
+                m.sender_chat = sender_chat
+                m.reply_to_message = None
+                m.delete = AsyncMock()
+                m.answer = AsyncMock()
+                m.reply = AsyncMock()
+                return m
+
+            def make_inline_msg(uid, via_uname="PsstRobot", via_id=77711, sender_chat=None):
+                m = MagicMock()
+                m.chat = SimpleNamespace(id=chat_id, type=ChatType.SUPERGROUP, title="Inline Guard Group")
+                m.from_user = SimpleNamespace(id=uid, full_name=f"User {uid}", username=f"u{uid}", is_bot=(uid == 1087968824))
+                m.sender_chat = sender_chat
+                m.reply_to_message = None
+                m.via_bot = SimpleNamespace(id=via_id, is_bot=True, username=via_uname)
+                m.text = "Inline result"
+                m.caption = None
+                m.entities = []
+                m.caption_entities = []
+                m.forward_origin = None
+                m.forward_from = None
+                m.forward_from_chat = None
+                m.quote = None
+                m.sticker = m.photo = m.video = m.animation = m.document = m.voice = m.audio = None
+                m.delete = AsyncMock()
+                return m
+
+            async def _fake_role(b, cid, uid, sender_chat_id=None, is_dm=False):
+                if uid == 101:
+                    return "owner", {"is_admin", "owner"}, False
+                if sender_chat_id == chat_id and uid == 1087968824:
+                    return "anon_admin", {"is_admin", "is_anonymous"}, True
+                if uid == 102:
+                    return "tg_admin", {"is_admin", "can_delete_messages"}, False
+                return "member", set(), False
+
+            with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=True)), \
+                 patch.object(bot, "check_admin_rights", new=AsyncMock(side_effect=lambda b, c, u, **k: u in (101, 102, 1087968824))), \
+                 patch.object(bot.AUTH_SERVICE, "get_telegram_role", new=AsyncMock(side_effect=_fake_role)), \
+                 patch.object(bot.DatabaseService, "save_settings_background"), \
+                 patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=bot.ProfileSnapshot(user_id=200, bio_available=False, channel_available=False))):
+
+                # 1. /addblocklist inline:@PsstRobot
+                await bot.handle_addblocklist(make_cmd_msg(101), SimpleNamespace(args="inline:@PsstRobot"), mock_bot)
+                self.assertEqual(bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"], ["psstrobot"])
+
+                # Regular member using @PsstRobot -> DELETED
+                m_mem = make_inline_msg(200, "PsstRobot")
+                await bot.message_media_and_link_interceptor(m_mem, mock_bot)
+                m_mem.delete.assert_awaited_once()
+
+                # Regular admin using @PsstRobot -> ALSO DELETED!
+                m_adm = make_inline_msg(102, "psstrobot")
+                await bot.message_media_and_link_interceptor(m_adm, mock_bot)
+                m_adm.delete.assert_awaited_once()
+
+                # Group Owner using @PsstRobot -> EXEMPT!
+                m_own = make_inline_msg(101, "PsstRobot")
+                await bot.message_media_and_link_interceptor(m_own, mock_bot)
+                m_own.delete.assert_not_awaited()
+
+                # Anonymous Admin using @PsstRobot -> EXEMPT!
+                m_anon = make_inline_msg(1087968824, "PsstRobot", sender_chat=SimpleNamespace(id=chat_id))
+                await bot.message_media_and_link_interceptor(m_anon, mock_bot)
+                m_anon.delete.assert_not_awaited()
+
+                # Other inline bot (@gif) allowed while only @PsstRobot is blocked
+                m_other = make_inline_msg(200, "gif", via_id=77722)
+                await bot.message_media_and_link_interceptor(m_other, mock_bot)
+                m_other.delete.assert_not_awaited()
+
+                # 2. /delinline toggles ON auto-delete for ALL inline bots
+                await bot.handle_delinline(make_cmd_msg(101), SimpleNamespace(args="on"), mock_bot)
+                self.assertTrue(bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"])
+
+                m_gif_mem = make_inline_msg(200, "gif", via_id=77722)
+                m_gif_adm = make_inline_msg(102, "gif", via_id=77722)
+                m_gif_own = make_inline_msg(101, "gif", via_id=77722)
+                await bot.message_media_and_link_interceptor(m_gif_mem, mock_bot)
+                await bot.message_media_and_link_interceptor(m_gif_adm, mock_bot)
+                await bot.message_media_and_link_interceptor(m_gif_own, mock_bot)
+                m_gif_mem.delete.assert_awaited_once()
+                m_gif_adm.delete.assert_awaited_once()
+                m_gif_own.delete.assert_not_awaited()
+
+                # 3. /removeblocklist inline clears entire inline blocklist & auto-delete
+                await bot.handle_removeblocklist(make_cmd_msg(101), SimpleNamespace(args="inline"), mock_bot)
+                self.assertEqual(bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"], [])
+                self.assertFalse(bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"])
+
+                # 4. Persistence round-trip preserves new fields
+                bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"] = ["psstrobot"]
+                bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"] = True
+                restored = ChatSettingsModel.from_in_memory_dict(chat_id, "Inline Guard Group", bot.CHAT_SETTINGS[chat_id]).to_in_memory_dict()
+                self.assertEqual(restored["inline_bot_blocklist"], ["psstrobot"])
+                self.assertTrue(restored["auto_delete_inline_bots"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

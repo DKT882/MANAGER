@@ -24,6 +24,7 @@ from .catalog import (
     compute_telegram_until_date,
     get_normalized_media_rules,
     has_any_active_media_rule,
+    should_apply_media_target,
 )
 from .detector import classify_message_categories
 
@@ -155,7 +156,7 @@ async def evaluate_and_enforce_media_block(
     Unified Media Block execution pipeline.
     Returns True if a moderation action (delete and/or punishment) took effect.
     """
-    if is_admin or not has_any_active_media_rule(settings):
+    if not should_apply_media_target(settings, is_admin) or not has_any_active_media_rule(settings):
         return False
 
     chat_id = int(message.chat.id)

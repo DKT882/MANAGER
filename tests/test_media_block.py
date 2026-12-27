@@ -434,8 +434,9 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
             txt = format_media_block_text("My Group", s, page=page)
             self.assertIn(f"Page {page}/3", txt)
             kb = generate_media_block_keyboard(self.chat_a, s, page=page, is_dm=True)
-            # expected_rows category rows + 1 page row + 1 bottom row
-            self.assertEqual(len(kb.inline_keyboard), expected_rows + 2)
+            # expected_rows category rows + 1 page row + 1 target scope row + 1 bottom row
+            self.assertEqual(len(kb.inline_keyboard), expected_rows + 3)
+            self.assertEqual(len(kb.inline_keyboard[expected_rows + 1]), 3)
             for row in kb.inline_keyboard[:expected_rows]:
                 self.assertEqual(len(row), 7)
                 for btn in row:
@@ -738,6 +739,64 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(handled)
         self.assertEqual(s["media_ban_duration"], 3 * 2592000 + 2 * 86400 + 12 * 3600 + 4 * 60 + 34)
+
+    async def test_media_target_members_admins_both_modes_and_persistence(self):
+        fake_bot = make_fake_bot()
+        bot.CHAT_SETTINGS[self.chat_a] = copy.deepcopy(bot.DEFAULT_CHAT_CONFIG)
+        s = bot.CHAT_SETTINGS[self.chat_a]
+        set_category_punishment(s, "sticker", "warn")
+        toggle_category_delete(s, "sticker")
+
+        # 1. Switch target scope via UI callback -> admins -> rollback check -> both
+        q = MagicMock()
+        q.from_user = SimpleNamespace(id=1001)
+        q.message = MagicMock()
+        q.message.edit_text = AsyncMock()
+        q.answer = AsyncMock()
+        await handle_media_block_callback(
+            q, fake_bot, self.chat_a, ["dm", "mb", "scope", str(self.chat_a), "2", "admins"],
+            s, "My Group", True, AsyncMock(return_value=True), {}, AsyncMock()
+        )
+        self.assertEqual(s["media_target"], "admins")
+        self.assertIn("Admins", q.message.edit_text.call_args.args[0])
+
+        # Failed DB rollback keeps "admins"
+        await handle_media_block_callback(
+            q, fake_bot, self.chat_a, ["dm", "mb", "scope", str(self.chat_a), "2", "both"],
+            s, "My Group", True, AsyncMock(return_value=False), {}, AsyncMock()
+        )
+        self.assertEqual(s["media_target"], "admins")
+
+        # Admin sticker blocked when target=='admins', regular member allowed!
+        admin_stk = make_msg(chat_id=self.chat_a, user_id=2001, msg_id=6101, sticker=SimpleNamespace(file_unique_id="stk_a1", is_animated=False, is_video=False))
+        member_stk = make_msg(chat_id=self.chat_a, user_id=3001, msg_id=6102, sticker=SimpleNamespace(file_unique_id="stk_m1", is_animated=False, is_video=False))
+        with patch.object(bot, "check_admin_rights", new=AsyncMock(side_effect=lambda b, cid, uid, **kw: uid == 2001)), \
+             patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=False, channel_available=False))):
+            await bot.message_media_and_link_interceptor(admin_stk, fake_bot)
+            await bot.message_media_and_link_interceptor(member_stk, fake_bot)
+        admin_stk.delete.assert_awaited_once()
+        member_stk.delete.assert_not_awaited()
+        self.assertEqual(bot.WARN_CACHE[self.chat_a].get(2001, 0), 1)
+        self.assertEqual(bot.WARN_CACHE[self.chat_a].get(3001, 0), 0)
+
+        # Switch to 'both' -> both admin & member checked!
+        await handle_media_block_callback(
+            q, fake_bot, self.chat_a, ["dm", "mb", "scope", str(self.chat_a), "2", "both"],
+            s, "My Group", True, AsyncMock(return_value=True), {}, AsyncMock()
+        )
+        self.assertEqual(s["media_target"], "both")
+        admin_stk2 = make_msg(chat_id=self.chat_a, user_id=2001, msg_id=6103, sticker=SimpleNamespace(file_unique_id="stk_a2", is_animated=False, is_video=False))
+        member_stk2 = make_msg(chat_id=self.chat_a, user_id=3001, msg_id=6104, sticker=SimpleNamespace(file_unique_id="stk_m2", is_animated=False, is_video=False))
+        with patch.object(bot, "check_admin_rights", new=AsyncMock(side_effect=lambda b, cid, uid, **kw: uid == 2001)), \
+             patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=3001, bio_available=False, channel_available=False))):
+            await bot.message_media_and_link_interceptor(admin_stk2, fake_bot)
+            await bot.message_media_and_link_interceptor(member_stk2, fake_bot)
+        admin_stk2.delete.assert_awaited_once()
+        member_stk2.delete.assert_awaited_once()
+
+        # Model roundtrip preserves media_target
+        restored = ChatSettingsModel.from_in_memory_dict(self.chat_a, "My Group", s).to_in_memory_dict()
+        self.assertEqual(restored["media_target"], "both")
 
 
 if __name__ == "__main__":

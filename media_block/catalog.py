@@ -35,6 +35,14 @@ PUNISHMENT_LABELS: Dict[str, str] = {
     "ban": "🚷 Ban",
 }
 
+MEDIA_TARGET_MODES: Tuple[str, ...] = ("members", "admins", "both")
+
+MEDIA_TARGET_LABELS: Dict[str, str] = {
+    "members": "👥 Members",
+    "admins": "🛡️ Admins",
+    "both": "🌐 Both",
+}
+
 DEFAULT_MUTE_DURATION_SEC = 900    # 15 minutes
 DEFAULT_BAN_DURATION_SEC = 86400   # 1 day
 
@@ -338,6 +346,21 @@ def normalize_punishment(raw: Any) -> str:
     if val in PUNISHMENT_RANK:
         return val
     return "off"
+
+
+def normalize_media_target(raw: Any) -> str:
+    val = str(raw or "members").strip().lower()
+    return val if val in MEDIA_TARGET_MODES else "members"
+
+
+def should_apply_media_target(settings: Dict[str, Any], is_admin: bool) -> bool:
+    """Returns True if Media Block applies to the sender role ('members', 'admins', or 'both')."""
+    target = normalize_media_target(settings.get("media_target", "members"))
+    if target == "both":
+        return True
+    if target == "admins":
+        return bool(is_admin)
+    return not bool(is_admin)
 
 
 def migrate_legacy_media_settings(settings: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
