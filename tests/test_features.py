@@ -694,17 +694,22 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
 
         mock_bot = MagicMock()
         mock_bot.promote_chat_member = AsyncMock(return_value=True)
+        mock_bot.set_chat_administrator_custom_title = AsyncMock(return_value=True)
 
-        def make_msg(target_uid, target_name):
+        def make_msg(target_uid, target_name, with_reply=True):
             msg = MagicMock()
             msg.chat.id = chat_id
             msg.from_user = MagicMock(id=111000)
             msg.sender_chat = None
+            msg.entities = []
             msg.answer = AsyncMock()
             msg.delete = AsyncMock()
-            msg.reply_to_message = MagicMock()
-            msg.reply_to_message.from_user = MagicMock(id=target_uid, full_name=target_name, username=None)
-            msg.reply_to_message.sender_chat = None
+            if with_reply:
+                msg.reply_to_message = MagicMock()
+                msg.reply_to_message.from_user = MagicMock(id=target_uid, full_name=target_name, username=None)
+                msg.reply_to_message.sender_chat = None
+            else:
+                msg.reply_to_message = None
             return msg
 
         cmd = MagicMock(args=None)
@@ -712,7 +717,7 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
         with patch.object(bot, "check_admin_rights", new=AsyncMock(return_value=True)), \
              patch.object(bot, "wipe_trigger", new=AsyncMock()), \
              patch.object(bot.DatabaseService, "log_moderation_background"):
-            # 1. Default promote powers for user 555001
+            # 1. Default promote powers for user 555001 (no tag)
             msg1 = make_msg(555001, "Regular New Admin")
             asyncio.run(bot.handle_promote(msg1, cmd, mock_bot))
             call1 = mock_bot.promote_chat_member.await_args_list[0].kwargs
@@ -723,10 +728,12 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
             self.assertTrue(call1["can_invite_users"])
             self.assertFalse(call1["can_promote_members"])
             self.assertIn("Default Promote Powers", msg1.answer.await_args.args[0])
+            mock_bot.set_chat_administrator_custom_title.assert_not_awaited()
 
-            # 2. Custom per-admin powers for user 555002
+            # 2. Custom per-admin powers for user 555002 + admin tag on reply (/promote GCceo)
             msg2 = make_msg(555002, "Special Admin")
-            asyncio.run(bot.handle_promote(msg2, cmd, mock_bot))
+            cmd_reply_tag = MagicMock(args="GCceo")
+            asyncio.run(bot.handle_promote(msg2, cmd_reply_tag, mock_bot))
             call2 = mock_bot.promote_chat_member.await_args_list[1].kwargs
             self.assertEqual(call2["user_id"], 555002)
             self.assertFalse(call2["can_delete_messages"])
@@ -735,7 +742,31 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
             self.assertTrue(call2["can_manage_video_chats"])
             self.assertTrue(call2["can_change_info"])
             self.assertTrue(call2["can_promote_members"])
+            mock_bot.set_chat_administrator_custom_title.assert_awaited_once_with(
+                chat_id=chat_id, user_id=555002, custom_title="GCceo"
+            )
             self.assertIn("Custom Admin Powers", msg2.answer.await_args.args[0])
+            self.assertIn("GCceo", msg2.answer.await_args.args[0])
+
+            # 3. Promote via @username + multi-word tag (>16 chars trimmed safely)
+            bot.USERNAME_CACHE["newlead"] = (555003, "New Lead")
+            msg3 = make_msg(555003, "New Lead", with_reply=False)
+            cmd_uname_tag = MagicMock(args="@newlead Head Moderator Plus")
+            asyncio.run(bot.handle_promote(msg3, cmd_uname_tag, mock_bot))
+            self.assertEqual(
+                mock_bot.set_chat_administrator_custom_title.await_args.kwargs,
+                {"chat_id": chat_id, "user_id": 555003, "custom_title": "Head Moderator P"},
+            )
+            self.assertIn("trimmed to 16 chars", msg3.answer.await_args.args[0])
+
+            # 4. Tag API failure still reports successful promotion cleanly
+            mock_bot.set_chat_administrator_custom_title = AsyncMock(
+                side_effect=Exception("CHAT_ADMIN_REQUIRED")
+            )
+            msg4 = make_msg(555004, "Tag Err User")
+            asyncio.run(bot.handle_promote(msg4, MagicMock(args="CEO"), mock_bot))
+            self.assertIn("Promoted:", msg4.answer.await_args.args[0])
+            self.assertIn("Not set", msg4.answer.await_args.args[0])
 
     def test_promote_powers_access_control_and_callbacks(self):
         """Verify Promote Powers settings are strictly accessible ONLY to Exempt Admins or Add-Admins."""

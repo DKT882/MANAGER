@@ -1280,7 +1280,12 @@ async def resolve_target(
                 if entity.type == "text_mention" and entity.user:
                     if entity.user.username:
                         USERNAME_CACHE[entity.user.username.lower()] = (entity.user.id, entity.user.full_name)
-                    return entity.user.id, entity.user.full_name, remaining.strip()
+                    msg_txt = getattr(message, "text", None) or ""
+                    if msg_txt and len(msg_txt) >= (entity.offset + entity.length):
+                        rem = msg_txt[entity.offset + entity.length:].strip()
+                    else:
+                        rem = remaining.strip()
+                    return entity.user.id, entity.user.full_name, rem
 
         # Target username resolution (handles both @username and username without @)
         target_handle = first_arg.lstrip("@").lower().strip()
@@ -3549,10 +3554,18 @@ async def handle_promote(message: Message, command: CommandObject, bot: Bot) -> 
         await send_ephemeral(message, "⚠️ Only administrators can promote members.")
         return
 
-    target_id, target_name, _ = await resolve_target(message, command, bot=bot)
+    target_id, target_name, extra_args = await resolve_target(message, command, bot=bot)
     if not target_id:
-        await send_ephemeral(message, "⚠️ <b>Usage:</b> Reply to a user's message or specify their User ID with <code>/promote</code>.")
+        await send_ephemeral(
+            message,
+            "⚠️ <b>Usage:</b> Reply to a user's message with <code>/promote [tag]</code> "
+            "or use <code>/promote @username [tag]</code>.",
+        )
         return
+
+    raw_tag = re.sub(r"\s+", " ", str(extra_args or "")).strip()
+    custom_title = raw_tag[:16].rstrip() if raw_tag else ""
+    trimmed_note = " <i>(trimmed to 16 chars)</i>" if len(raw_tag) > 16 else ""
 
     s = CHAT_SETTINGS[message.chat.id]
     perms, is_custom = resolve_promote_permissions(s, target_id)
@@ -3561,10 +3574,24 @@ async def handle_promote(message: Message, command: CommandObject, bot: Bot) -> 
     try:
         await apply_admin_permissions(bot, message.chat.id, target_id, perms)
         ADMIN_CACHE.pop((message.chat.id, target_id), None)
+
+        tag_line = ""
+        if custom_title:
+            try:
+                await bot.set_chat_administrator_custom_title(
+                    chat_id=message.chat.id,
+                    user_id=target_id,
+                    custom_title=custom_title,
+                )
+                tag_line = f"\n🏷️ <b>Admin Tag:</b> <code>{html.escape(custom_title)}</code>{trimmed_note}"
+            except Exception as tag_err:
+                tag_line = f"\n🏷️ <b>Admin Tag:</b> ⚠️ Not set (<code>{html.escape(str(tag_err))}</code>)"
+
         mention = f"<a href='tg://user?id={target_id}'>{html.escape(target_name or f'User {target_id}')}</a>"
         powers_summary = format_promote_powers_summary(perms)
         await message.answer(
-            f"⭐ <b>Promoted:</b> {mention} is now an Administrator.\n"
+            f"⭐ <b>Promoted:</b> {mention} is now an Administrator."
+            f"{tag_line}\n"
             f"🔑 <b>Profile:</b> <code>{source_label}</code>\n"
             f"🛡️ <b>Powers:</b> {powers_summary}",
             parse_mode=ParseMode.HTML
@@ -3574,8 +3601,8 @@ async def handle_promote(message: Message, command: CommandObject, bot: Bot) -> 
             user_id,
             target_id,
             "promote",
-            reason=source_label,
-            metadata={"source": source_label, "perms": perms}
+            reason=f"{source_label}" + (f" [Tag: {custom_title}]" if custom_title else ""),
+            metadata={"source": source_label, "perms": perms, "custom_title": custom_title or None}
         )
     except Exception as e:
         await send_ephemeral(message, f"❌ Failed to promote: <code>{html.escape(str(e))}</code>. Please ensure the bot is an Admin with 'Add New Admins' right.")
