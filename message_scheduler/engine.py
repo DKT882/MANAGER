@@ -124,7 +124,7 @@ class MessageSchedulerEngine:
         max_concurrency: Optional[int] = None,
         global_rate_per_sec: Optional[float] = None,
         group_rate_per_min: Optional[int] = None,
-        min_group_gap_sec: float = 0.4,
+        min_group_gap_sec: float = 0.15,
     ) -> None:
         self._get_bot = bot_provider
         self._get_eligible_groups = eligible_groups_provider
@@ -645,7 +645,7 @@ class MessageSchedulerEngine:
                     due.append((sid, cid))
                 elif delta < soonest_sec:
                     soonest_sec = delta
-        return due, max(0.25, min(5.0, soonest_sec))
+        return due, max(0.02, min(2.0, soonest_sec))
 
     async def _scheduler_loop(self) -> None:
         while self._running:
@@ -661,7 +661,7 @@ class MessageSchedulerEngine:
                     except asyncio.TimeoutError:
                         pass
                 else:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -861,23 +861,29 @@ class MessageSchedulerEngine:
 
         lock = self._get_lock(schedule_id, chat_id)
         async with lock:
-            async with self._semaphore:
-                sched = self._schedules.get(schedule_id)
-                if not sched:
-                    return {"ok": False, "error": "Schedule deleted", "message_ids": []}
-                if trigger_type != "TEST" and (not sched.get("active") or int(sched.get("version", 1)) != expected_version):
-                    return {"ok": False, "error": "Schedule invalidated or paused", "message_ids": []}
+            sched = self._schedules.get(schedule_id)
+            if not sched:
+                return {"ok": False, "error": "Schedule deleted", "message_ids": []}
+            if trigger_type != "TEST" and (not sched.get("active") or int(sched.get("version", 1)) != expected_version):
+                return {"ok": False, "error": "Schedule invalidated or paused", "message_ids": []}
 
-                now = _utc_now()
-                # Distributed MongoDB lock (protects multi-worker setups & recovers expired leases)
-                lease_ok = await DatabaseService.claim_schedule_state_lock(
-                    schedule_id, chat_id, self._worker_id, now, now + timedelta(seconds=30)
-                )
-                if not lease_ok and trigger_type != "TEST":
-                    return {"ok": False, "error": "Locked by peer worker", "message_ids": []}
-
+            now = _utc_now()
+            # Run rate-limit spacing and MongoDB lock acquisition OUTSIDE _semaphore and IN PARALLEL
+            # so slow DB RTTs or per-group sleeps never block unrelated schedules.
+            if trigger_type == "TEST":
                 await self._enforce_rate_limits(int(chat_id))
+                lease_ok = True
+            else:
+                _, lease_ok = await asyncio.gather(
+                    self._enforce_rate_limits(int(chat_id)),
+                    DatabaseService.claim_schedule_state_lock(
+                        schedule_id, chat_id, self._worker_id, now, now + timedelta(seconds=30)
+                    ),
+                )
+            if not lease_ok and trigger_type != "TEST":
+                return {"ok": False, "error": "Locked by peer worker", "message_ids": []}
 
+            async with self._semaphore:
                 # Re-validate after waiting on lock/rate limits
                 sched = self._schedules.get(schedule_id)
                 if not sched or (trigger_type != "TEST" and (not sched.get("active") or int(sched.get("version", 1)) != expected_version)):
@@ -886,13 +892,19 @@ class MessageSchedulerEngine:
                 st = self._ensure_state(schedule_id, chat_id, sched)
                 st["status"] = "running"
 
-                # 1. Delete Previous message(s) sent by THIS schedule in THIS group
+                # 1. Delete Previous message(s) sent by THIS schedule in THIS group (concurrently for albums)
                 if sched.get("delete_previous") and st.get("prev_message_ids"):
-                    for old_mid in list(st["prev_message_ids"]):
+                    old_ids = [int(mid) for mid in st["prev_message_ids"]]
+                    if len(old_ids) == 1:
                         try:
-                            await bot.delete_message(chat_id=int(chat_id), message_id=int(old_mid))
+                            await bot.delete_message(chat_id=int(chat_id), message_id=old_ids[0])
                         except Exception:
                             pass
+                    elif old_ids:
+                        await asyncio.gather(
+                            *(bot.delete_message(chat_id=int(chat_id), message_id=mid) for mid in old_ids),
+                            return_exceptions=True,
+                        )
                     st["prev_message_ids"] = []
 
                 # 2. Deliver configured message with bounded FloodWait/network retries
@@ -950,15 +962,31 @@ class MessageSchedulerEngine:
                 finished_at = _utc_now()
 
                 if sent_ids and err_msg is None:
+                    if cur_s.get("pin_message"):
+                        try:
+                            await bot.pin_chat_message(
+                                chat_id=int(chat_id),
+                                message_id=int(sent_ids[0]),
+                                disable_notification=True,
+                            )
+                        except Exception as pe:
+                            logger.warning(
+                                "Scheduler pin failed in chat %s for schedule %s (missing pin rights?): %s",
+                                chat_id, schedule_id, pe,
+                            )
                     st["prev_message_ids"] = sent_ids
                     st["last_execution_at"] = finished_at
                     st["status"] = "ok"
                     st["retry_count"] = 0
                     st["last_error"] = None
                     if trigger_type == "DURATION":
-                        # Refresh independent random/fixed next_execution_at strictly per (schedule_id, chat_id)
-                        st["next_execution_at"] = finished_at + timedelta(seconds=self._compute_next_interval_sec(sched))
+                        # Preserve pre-scheduled next_execution_at when still in the future (eliminates send-time drift);
+                        # only compute fresh interval if missing or send took longer than the interval.
+                        cur_nxt = _ensure_utc(st.get("next_execution_at"))
+                        if cur_nxt is None or cur_nxt <= finished_at:
+                            st["next_execution_at"] = finished_at + timedelta(seconds=self._compute_next_interval_sec(sched))
                         self._stats["duration_triggers"] += 1
+                        self._wakeup.set()
                     elif trigger_type == "KEYWORD":
                         self._stats["keyword_triggers"] += 1
                     self._stats["messages_sent"] += 1

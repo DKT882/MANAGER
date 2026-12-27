@@ -440,6 +440,7 @@ class MessageScheduleModel(BaseModel):
     message: MessagePayloadSpec = Field(default_factory=MessagePayloadSpec)
     delete_previous: bool = Field(default=False)
     auto_reply: bool = Field(default=False)
+    pin_message: bool = Field(default=False)
 
     duration_enabled: bool = Field(default=False)
     duration_mode: Literal["FIXED", "RANDOM"] = "FIXED"

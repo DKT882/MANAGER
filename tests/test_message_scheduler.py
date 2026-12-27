@@ -738,6 +738,125 @@ class TestSchedulerAuditSecurityAndReliability(unittest.IsolatedAsyncioTestCase)
             await eng.execute_delivery(s["schedule_id"], -10011, trigger_type="DURATION")
             self.assertGreaterEqual(eng.get_stats()["rate_limit_waits"], 1)
 
+    async def test_pin_message_toggle_execution_and_error_resilience(self):
+        from message_scheduler.tg_ui import SCHED_DRAFTS, handle_scheduler_callback
+
+        mock_bot = MagicMock()
+        next_mid = 880
+
+        async def _send_msg(**kwargs):
+            nonlocal next_mid
+            next_mid += 1
+            return SimpleNamespace(message_id=next_mid)
+
+        mock_bot.send_message = AsyncMock(side_effect=_send_msg)
+        mock_bot.pin_chat_message = AsyncMock()
+        eng = MessageSchedulerEngine(bot_provider=lambda: mock_bot, eligible_groups_provider=lambda: [-10099])
+
+        with patch("message_scheduler.engine.DatabaseService.upsert_message_schedule_background"), \
+             patch("message_scheduler.engine.DatabaseService.upsert_schedule_state_background"), \
+             patch("message_scheduler.engine.DatabaseService.insert_schedule_log_background"):
+            SCHED_DRAFTS.clear()
+            q = MagicMock()
+            q.from_user = SimpleNamespace(id=501)
+            q.message = MagicMock()
+            q.message.chat = SimpleNamespace(type="private", id=501)
+            q.message.edit_text = AsyncMock()
+            q.answer = AsyncMock()
+
+            async def _auth(b, cid, uid, **kw):
+                return True
+
+            async def _title(b, cid):
+                return "Pune Group"
+
+            # Toggle Pin ON in Telegram draft UI
+            q.data = "ms:dtog:-10099:pin"
+            await handle_scheduler_callback(q, mock_bot, eng, _auth, _title, {})
+            self.assertTrue(SCHED_DRAFTS[(501, -10099)]["pin_message"])
+            edited_txt = q.message.edit_text.call_args.args[0]
+            self.assertIn("Pin Message:", edited_txt)
+            edited_kb = q.message.edit_text.call_args.kwargs["reply_markup"]
+            btn_texts = [b.text for row in edited_kb.inline_keyboard for b in row]
+            self.assertIn("📌 Pin: 🟢 ON", btn_texts)
+
+            # Schedule with pin_message=True calls pin_chat_message silently
+            s_pin = await eng.create_schedule({
+                "name": "PinnedNotice",
+                "scope": "GROUP",
+                "chat_id": -10099,
+                "active": True,
+                "pin_message": True,
+                "message": {"msg_type": "text", "text": "Pinned announcement"},
+            })
+            res_ok = await eng.execute_delivery(s_pin["schedule_id"], -10099, trigger_type="DURATION")
+            self.assertTrue(res_ok["ok"])
+            mock_bot.pin_chat_message.assert_awaited_once_with(
+                chat_id=-10099, message_id=res_ok["message_ids"][0], disable_notification=True
+            )
+
+            # Pin failure due to missing permissions does not fail message delivery
+            mock_bot.pin_chat_message = AsyncMock(side_effect=Exception("not enough rights to manage pinned messages"))
+            res_noperm = await eng.execute_delivery(s_pin["schedule_id"], -10099, trigger_type="KEYWORD")
+            self.assertTrue(res_noperm["ok"])
+
+            # Default pin_message=False does not call pin_chat_message
+            mock_bot.pin_chat_message = AsyncMock()
+            s_nopin = await eng.create_schedule({
+                "name": "NormalNotice",
+                "scope": "GROUP",
+                "chat_id": -10099,
+                "active": True,
+                "message": {"msg_type": "text", "text": "Unpinned"},
+            })
+            self.assertFalse(s_nopin["pin_message"])
+            res_normal = await eng.execute_delivery(s_nopin["schedule_id"], -10099, trigger_type="DURATION")
+            self.assertTrue(res_normal["ok"])
+            mock_bot.pin_chat_message.assert_not_awaited()
+
+    async def test_parallel_lock_rate_limit_and_concurrent_album_deletes(self):
+        import time
+
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=950))
+
+        async def _delayed_delete(**kwargs):
+            await asyncio.sleep(0.06)
+
+        mock_bot.delete_message = AsyncMock(side_effect=_delayed_delete)
+        # Semaphore=1 to prove Group A's DB lock + rate sleep do not hold semaphore and serialize uncontested work
+        eng = MessageSchedulerEngine(
+            bot_provider=lambda: mock_bot,
+            eligible_groups_provider=lambda: [-10051, -10052],
+            max_concurrency=1,
+            min_group_gap_sec=0.0,
+        )
+
+        async def _slow_db_lock(sid, cid, owner, now_dt, exp_dt):
+            await asyncio.sleep(0.06)
+            return True
+
+        with patch("message_scheduler.engine.DatabaseService.upsert_message_schedule_background"), \
+             patch("message_scheduler.engine.DatabaseService.upsert_schedule_state_background"), \
+             patch("message_scheduler.engine.DatabaseService.insert_schedule_log_background"), \
+             patch("database.service.DatabaseService.claim_schedule_state_lock", new=AsyncMock(side_effect=_slow_db_lock)):
+            s1 = await eng.create_schedule({
+                "name": "AlbDel",
+                "scope": "GROUP",
+                "chat_id": -10051,
+                "active": True,
+                "delete_previous": True,
+                "message": {"msg_type": "text", "text": "Hi"},
+            })
+            # Seed 4 previous album IDs -> concurrent delete should complete in ~0.06s, NOT 0.24s!
+            eng._ensure_state(s1["schedule_id"], -10051, s1)["prev_message_ids"] = [1, 2, 3, 4]
+            t0 = time.monotonic()
+            res = await eng.execute_delivery(s1["schedule_id"], -10051, trigger_type="KEYWORD")
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res["ok"])
+            self.assertEqual(mock_bot.delete_message.await_count, 4)
+            self.assertLess(elapsed, 0.20)
+
 
 if __name__ == "__main__":
     unittest.main()

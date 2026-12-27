@@ -336,6 +336,7 @@
               <label class="check-pill"><input type="checkbox" id="sc-active" checked> Active</label>
               <label class="check-pill"><input type="checkbox" id="sc-del-prev"> Delete Previous</label>
               <label class="check-pill"><input type="checkbox" id="sc-auto-reply"> Auto Reply</label>
+              <label class="check-pill"><input type="checkbox" id="sc-pin-msg"> 📌 Pin Message</label>
               <label class="check-pill"><input type="checkbox" id="sc-link-preview" checked onchange="updateComposerPreview()"> 🔗 Link Bubble</label>
             </div>
 
@@ -712,7 +713,8 @@ function renderScheduleCard(s, isGlobal) {
       <span>${durDesc}</span>
       <span>${kwDesc}</span>
       <span>${s.auto_reply ? '↩️ Reply ON' : '💬 Normal'}</span>
-      <span>${s.delete_previous ? '🗑️ DelPrev ON' : '📌 Keep Prev'}</span>
+      <span>${s.delete_previous ? '🗑️ DelPrev ON' : '📄 Keep Prev'}</span>
+      <span>${s.pin_message ? '📌 Pin ON' : '📍 No Pin'}</span>
     </div>
     <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">${msgPrev.slice(0, 120)} ${stateCount ? ' • ' + stateCount : ''}</div>
     <div class="actions-wrap">
@@ -781,6 +783,7 @@ function resetComposer() {
   document.getElementById('sc-active').checked = true;
   document.getElementById('sc-del-prev').checked = false;
   document.getElementById('sc-auto-reply').checked = false;
+  document.getElementById('sc-pin-msg').checked = false;
   document.getElementById('sc-link-preview').checked = true;
   document.getElementById('sc-dur-on').checked = true;
   document.getElementById('sc-dur-mode').value = 'FIXED';
@@ -819,6 +822,7 @@ function editScheduleFromCard(encoded) {
   document.getElementById('sc-active').checked = !!s.active;
   document.getElementById('sc-del-prev').checked = !!s.delete_previous;
   document.getElementById('sc-auto-reply').checked = !!s.auto_reply;
+  document.getElementById('sc-pin-msg').checked = !!s.pin_message;
   document.getElementById('sc-dur-on').checked = !!s.duration_enabled;
   document.getElementById('sc-dur-mode').value = s.duration_mode || 'FIXED';
   document.getElementById('sc-fixed-sec').value = s.fixed_seconds || 60;
@@ -1070,6 +1074,7 @@ async function saveComposerSchedule() {
     active: document.getElementById('sc-active').checked,
     delete_previous: document.getElementById('sc-del-prev').checked,
     auto_reply: document.getElementById('sc-auto-reply').checked,
+    pin_message: document.getElementById('sc-pin-msg').checked,
     duration_enabled: document.getElementById('sc-dur-on').checked,
     duration_mode: document.getElementById('sc-dur-mode').value,
     fixed_seconds: parseInt(document.getElementById('sc-fixed-sec').value || '60', 10),
