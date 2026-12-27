@@ -1262,12 +1262,15 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
                     return "owner", {"is_admin", "owner"}, False
                 if sender_chat_id == chat_id and uid == 1087968824:
                     return "anon_admin", {"is_admin", "is_anonymous"}, True
-                if uid == 102:
+                if uid in (102, 103):
                     return "tg_admin", {"is_admin", "can_delete_messages"}, False
                 return "member", set(), False
 
+            # User 103 is an explicitly Authorized Admin (/addadmin); User 102 is an ordinary admin only
+            bot.AUTHORIZED_ADMINS_CACHE[chat_id][103] = {"chat_id": chat_id, "user_id": 103, "can_delegate": False}
+
             with patch.object(bot, "check_can_setup_bot", new=AsyncMock(return_value=True)), \
-                 patch.object(bot, "check_admin_rights", new=AsyncMock(side_effect=lambda b, c, u, **k: u in (101, 102, 1087968824))), \
+                 patch.object(bot, "check_admin_rights", new=AsyncMock(side_effect=lambda b, c, u, **k: u in (101, 102, 103, 1087968824))), \
                  patch.object(bot.AUTH_SERVICE, "get_telegram_role", new=AsyncMock(side_effect=_fake_role)), \
                  patch.object(bot.DatabaseService, "save_settings_background"), \
                  patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=bot.ProfileSnapshot(user_id=200, bio_available=False, channel_available=False))):
@@ -1281,12 +1284,17 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
                 await bot.message_media_and_link_interceptor(m_mem, mock_bot)
                 m_mem.delete.assert_awaited_once()
 
-                # Regular admin using @PsstRobot -> ALSO DELETED!
+                # Ordinary non-authorized admin (102) using @PsstRobot -> ALSO DELETED!
                 m_adm = make_inline_msg(102, "psstrobot")
                 await bot.message_media_and_link_interceptor(m_adm, mock_bot)
                 m_adm.delete.assert_awaited_once()
 
-                # Group Owner using @PsstRobot -> EXEMPT!
+                # Authorized Admin (103, /addadmin) using @PsstRobot -> EXEMPT!
+                m_auth = make_inline_msg(103, "PsstRobot")
+                await bot.message_media_and_link_interceptor(m_auth, mock_bot)
+                m_auth.delete.assert_not_awaited()
+
+                # Group Owner (101) using @PsstRobot -> EXEMPT!
                 m_own = make_inline_msg(101, "PsstRobot")
                 await bot.message_media_and_link_interceptor(m_own, mock_bot)
                 m_own.delete.assert_not_awaited()
@@ -1307,12 +1315,15 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
 
                 m_gif_mem = make_inline_msg(200, "gif", via_id=77722)
                 m_gif_adm = make_inline_msg(102, "gif", via_id=77722)
+                m_gif_auth = make_inline_msg(103, "gif", via_id=77722)
                 m_gif_own = make_inline_msg(101, "gif", via_id=77722)
                 await bot.message_media_and_link_interceptor(m_gif_mem, mock_bot)
                 await bot.message_media_and_link_interceptor(m_gif_adm, mock_bot)
+                await bot.message_media_and_link_interceptor(m_gif_auth, mock_bot)
                 await bot.message_media_and_link_interceptor(m_gif_own, mock_bot)
                 m_gif_mem.delete.assert_awaited_once()
                 m_gif_adm.delete.assert_awaited_once()
+                m_gif_auth.delete.assert_not_awaited()
                 m_gif_own.delete.assert_not_awaited()
 
                 # 3. /removeblocklist inline clears entire inline blocklist & auto-delete
@@ -1320,7 +1331,61 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
                 self.assertEqual(bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"], [])
                 self.assertFalse(bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"])
 
-                # 4. Persistence round-trip preserves new fields
+                # 4. DM Settings UI setup (Blocks -> Add, Toggle, Remove, Clear) + Strict Auth Enforcement
+                bot.CHAT_SETTINGS[chat_id]["excepted_admins"] = [104]  # Legacy exempted admin (NOT /addadmin)
+                bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"] = []
+                bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"] = False
+
+                with patch.object(bot, "send_or_replace_dm_settings", new=AsyncMock()) as dm_mock:
+                    # Authorized Admin (103) opens cust:inlbladd & adds @PsstRobot + @vid via DM
+                    q_add_auth = MagicMock(
+                        data=f"dm:cust:inlbladd:{chat_id}",
+                        from_user=SimpleNamespace(id=103, full_name="AuthAdmin", username="authadm"),
+                        answer=AsyncMock(),
+                        message=MagicMock(chat=SimpleNamespace(id=103, type=ChatType.PRIVATE), sender_chat=None, message_id=20, edit_text=AsyncMock()),
+                    )
+                    await bot.handle_settings_callback(q_add_auth, mock_bot)
+                    self.assertEqual(bot.PENDING_CUSTOM_INPUT.get(103), (chat_id, "inlbladd"))
+
+                    dm_in = MagicMock()
+                    dm_in.from_user = SimpleNamespace(id=103, full_name="AuthAdmin", username="authadm")
+                    dm_in.chat = SimpleNamespace(id=103, type=ChatType.PRIVATE)
+                    dm_in.text = "@PsstRobot, @vid"
+                    await bot.handle_dm_custom_text(dm_in, mock_bot)
+                    self.assertEqual(bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"], ["psstrobot", "vid"])
+                    kb_blocks = dm_mock.await_args.kwargs["reply_markup"]
+                    blk_btn_texts = [b.text for r in kb_blocks.inline_keyboard for b in r]
+                    self.assertIn("➕ Add Inline Bot", blk_btn_texts)
+                    self.assertIn("❌ @psstrobot", blk_btn_texts)
+                    self.assertIn("🧹 Clear Inline List", blk_btn_texts)
+
+                    # Quick-remove index 0 via DM callback removes @psstrobot cleanly
+                    q_rem_auth = MagicMock(
+                        data=f"dm:inlblrem:{chat_id}:0",
+                        from_user=SimpleNamespace(id=103, full_name="AuthAdmin", username="authadm"),
+                        answer=AsyncMock(),
+                        message=MagicMock(chat=SimpleNamespace(id=103, type=ChatType.PRIVATE), sender_chat=None, message_id=20, edit_text=AsyncMock()),
+                    )
+                    await bot.handle_settings_callback(q_rem_auth, mock_bot)
+                    self.assertEqual(bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"], ["vid"])
+
+                    # Legacy excepted_admin (104) & ordinary admin (102) DENIED from DM inline blocklist controls & commands
+                    for denied_uid in (102, 104, 200):
+                        q_den = MagicMock(
+                            data=f"dm:toggle:auto_delete_inline_bots:{chat_id}:blocks",
+                            from_user=SimpleNamespace(id=denied_uid, full_name="Denied", username="den"),
+                            answer=AsyncMock(),
+                            message=MagicMock(chat=SimpleNamespace(id=denied_uid, type=ChatType.PRIVATE), sender_chat=None, message_id=21, edit_text=AsyncMock()),
+                        )
+                        await bot.handle_settings_callback(q_den, mock_bot)
+                        self.assertFalse(bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"])
+                        self.assertTrue(q_den.answer.await_args.kwargs.get("show_alert"))
+
+                        cmd_den = make_cmd_msg(denied_uid)
+                        await bot.handle_addblocklist(cmd_den, SimpleNamespace(args="inline:@BadBot"), mock_bot)
+                        self.assertNotIn("badbot", bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"])
+
+                # 5. Persistence round-trip preserves new fields
                 bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"] = ["psstrobot"]
                 bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"] = True
                 restored = ChatSettingsModel.from_in_memory_dict(chat_id, "Inline Guard Group", bot.CHAT_SETTINGS[chat_id]).to_in_memory_dict()

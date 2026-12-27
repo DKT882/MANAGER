@@ -748,6 +748,48 @@ async def check_can_setup_bot(
     return allowed
 
 
+async def check_can_manage_inline_blocklist(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    sender_chat_id: Optional[int] = None,
+    is_dm: bool = False,
+) -> bool:
+    """
+    Strict permission check for adding, toggling, or deleting Inline Bot Blocklist rules.
+    Permits ONLY:
+    1. Group Owner (ChatMemberOwner)
+    2. Anonymous Admin (in-group or DM with is_anonymous=True)
+    3. Explicitly Authorized Administrator (/addadmin) who still holds Telegram admin rights
+    (Excludes legacy /exemptadmin, ordinary Telegram admins, and regular members.)
+    """
+    if not chat_id or user_id == 777000:
+        return False
+    if sender_chat_id is not None and int(sender_chat_id) != int(chat_id):
+        return False
+    if user_id and int(user_id) != 1087968824 and MongoDBManager.is_connected():
+        try:
+            await ensure_chat_settings_loaded(int(chat_id))
+            db = MongoDBManager.get_database()
+            if db is not None and int(user_id) not in AUTHORIZED_ADMINS_CACHE.get(int(chat_id), {}):
+                auth_doc = await db.authorized_admins.find_one(
+                    {"chat_id": int(chat_id), "user_id": int(user_id)},
+                    {"_id": 0},
+                )
+                if auth_doc:
+                    AUTHORIZED_ADMINS_CACHE[int(chat_id)][int(user_id)] = auth_doc
+        except Exception:
+            pass
+    allowed, eff_role, _ = await AUTH_SERVICE.check_manager_authorization(
+        bot=bot,
+        chat_id=int(chat_id),
+        user_id=int(user_id),
+        sender_chat_id=sender_chat_id,
+        is_dm=is_dm,
+    )
+    return bool(allowed and eff_role in ("owner", "anon_admin", "authorized_admin"))
+
+
 async def check_can_manage_promote_powers(
     bot: Bot,
     chat_id: int,
@@ -4696,19 +4738,19 @@ def format_blocks_text(chat_title: str, s: Dict[str, Any]) -> str:
     st = "🟢 Enabled" if s.get("blacklist_enabled", True) else "🔴 Disabled"
     cnt = len(s.get("blacklisted_users", []))
     inl_st = "🟢 ON" if s.get("auto_delete_inline_bots") else "⚪ OFF"
-    inl_list = s.get("inline_bot_blocklist", []) or []
-    inl_preview = ", ".join(f"<code>@{html.escape(x)}</code>" for x in inl_list[:8]) if inl_list else "<i>None</i>"
-    if len(inl_list) > 8:
-        inl_preview += f" <i>(+{len(inl_list) - 8} more)</i>"
+    inl_list = [str(x).strip().lstrip("@").lower() for x in (s.get("inline_bot_blocklist", []) or []) if str(x).strip()]
+    inl_preview = ", ".join(f"<code>@{html.escape(x)}</code>" for x in inl_list[:10]) if inl_list else "<i>None</i>"
+    if len(inl_list) > 10:
+        inl_preview += f" <i>(+{len(inl_list) - 10} more)</i>"
     return (
-        "<b>Manager</b>\n"
+        f"<b>{html.escape(chat_title)}</b>\n"
         "🔐 <b>User Blocks &amp; Inline Bot Blocklist</b>\n"
         "Automatically ban blacklisted users and delete blocked inline bot messages "
-        "(applies to members &amp; admins; Owner &amp; Anonymous Admins exempt).\n\n"
+        "(applies to members &amp; ordinary admins; Owner, Anonymous Admins &amp; Authorized Admins exempt).\n\n"
         f"• <b>User Blacklist:</b> {st} (<code>{cnt}</code>)\n"
         f"• <b>Auto-Delete All Inline Bots:</b> {inl_st} (<code>/delinline</code>)\n"
         f"• <b>Blocked Inline Bots ({len(inl_list)}):</b> {inl_preview}\n\n"
-        "<i>Use <code>/addblocklist inline:@Bot</code> &amp; <code>/removeblocklist inline</code>.</i>"
+        "<i>Tap ➕ Add Inline Bot below or use <code>/addblocklist inline:@Bot</code> &amp; <code>/removeblocklist inline</code>.</i>"
     )
 
 
@@ -4717,11 +4759,32 @@ def generate_blocks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
     s = CHAT_SETTINGS[chat_id]
     st = "🟢 ON" if s.get("blacklist_enabled", True) else "⚪ OFF"
     inl_st = "🟢 ON" if s.get("auto_delete_inline_bots") else "⚪ OFF"
-    return InlineKeyboardMarkup(inline_keyboard=[
+    inl_list = [str(x).strip().lstrip("@").lower() for x in (s.get("inline_bot_blocklist", []) or []) if str(x).strip()]
+
+    rows: List[List[InlineKeyboardButton]] = [
         [InlineKeyboardButton(text=f"🛡️ Blacklist: {st}", callback_data=f"{prefix}toggle:blacklist_enabled:{chat_id}:blocks")],
         [InlineKeyboardButton(text=f"🤖 Auto-Delete Inline: {inl_st}", callback_data=f"{prefix}toggle:auto_delete_inline_bots:{chat_id}:blocks")],
-        [InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")],
-    ])
+    ]
+    action_row: List[InlineKeyboardButton] = [
+        InlineKeyboardButton(text="➕ Add Inline Bot", callback_data=f"{prefix}cust:inlbladd:{chat_id}")
+    ]
+    if inl_list:
+        action_row.append(InlineKeyboardButton(text="🧹 Clear Inline List", callback_data=f"{prefix}inlblclr:{chat_id}"))
+    rows.append(action_row)
+
+    # Quick-remove buttons for currently blocked inline bots (2 per row, up to 8 shown)
+    rem_row: List[InlineKeyboardButton] = []
+    for idx, bot_name in enumerate(inl_list[:8]):
+        lbl = f"❌ @{bot_name}"[:24]
+        rem_row.append(InlineKeyboardButton(text=lbl, callback_data=f"{prefix}inlblrem:{chat_id}:{idx}"))
+        if len(rem_row) == 2:
+            rows.append(rem_row)
+            rem_row = []
+    if rem_row:
+        rows.append(rem_row)
+
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def format_porn_text(chat_title: str, s: Dict[str, Any]) -> str:
@@ -6900,11 +6963,18 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         "open_here", "close", "toggle_rules_perm",
         "ma_start", "ma_start_now", "ma_cancel",
         "ms_toggle", "ms_confirm", "ms_mode", "ms_next", "ms_reset", "ms_del",
-        "exsearchclr", "authdeleg_policy",
+        "exsearchclr", "authdeleg_policy", "inlblclr",
     ):
         try:
             chat_id = int(parts[2])
         except ValueError:
+            await query.answer()
+            return
+    elif action == "inlblrem":
+        try:
+            chat_id = int(parts[2])
+            target_len = int(parts[3])
+        except (ValueError, IndexError):
             await query.answer()
             return
     elif action in ("ma_confirm", "ma_discard"):
@@ -7030,6 +7100,17 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     elif action == "menu" and subname == "schedmenu":
         if not await check_can_manage_local_scheduler(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
             await query.answer("🔒 Only the Group Owner, Anonymous Admins, or Authorized Admins can manage local schedules.", show_alert=True)
+            return
+    elif (
+        action in ("inlblrem", "inlblclr")
+        or (action == "toggle" and len(parts) > 2 and parts[2] == "auto_delete_inline_bots")
+        or (action == "cust" and subname == "inlbladd")
+    ):
+        if not await check_can_manage_inline_blocklist(bot, chat_id, user_id, sender_chat_id=sender_chat_id, is_dm=is_dm):
+            await query.answer(
+                "🔒 Only Authorized Admins (/addadmin), Anonymous Admins, or the Group Owner can manage the Inline Bot Blocklist.",
+                show_alert=True,
+            )
             return
     else:
         if not can_full_setup:
@@ -7847,6 +7928,36 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
         return
 
     # 7. Customize Text in PM
+    if action == "inlblrem":
+        bl = [str(x).strip().lstrip("@").lower() for x in (s.get("inline_bot_blocklist") or []) if str(x).strip()]
+        if 0 <= target_len < len(bl):
+            removed_bot = bl.pop(target_len)
+            s["inline_bot_blocklist"] = bl
+            DatabaseService.save_settings_background(chat_id, chat_title, s)
+            toast_txt = f"Removed @{removed_bot} from inline blocklist."
+        else:
+            toast_txt = "Inline bot entry already removed."
+        text = format_blocks_text(chat_title, s)
+        kb = generate_blocks_keyboard(chat_id, is_dm=is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer(toast_txt)
+        return
+
+    if action == "inlblclr":
+        s["inline_bot_blocklist"] = []
+        DatabaseService.save_settings_background(chat_id, chat_title, s)
+        text = format_blocks_text(chat_title, s)
+        kb = generate_blocks_keyboard(chat_id, is_dm=is_dm)
+        try:
+            await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        await query.answer("Cleared inline bot blocklist.")
+        return
+
     if action == "cust":
         if subname == "authadd":
             if not await AUTH_SERVICE.can_manage_authorized_admins(
@@ -7893,6 +8004,21 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
                     f"<i>Send /cancel to abort.</i>",
                 )
                 await query.answer("Send custom duration in PM...")
+                return
+            if subname == "inlbladd":
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
+                    f"🤖 <b>Add Blocked Inline Bot</b>\n\n"
+                    f"<b>Group:</b> <code>{html.escape(chat_title)}</code>\n\n"
+                    "Send the inline bot's <b>@username</b> (e.g. <code>@PsstRobot</code>) or Bot ID to block.\n"
+                    "<i>You can send multiple separated by spaces or commas.\n"
+                    "Applies to members &amp; ordinary admins (Owner, Anonymous Admins &amp; Authorized Admins exempt).</i>",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:menu:blocks:{chat_id}")]
+                    ]),
+                )
+                await query.answer("Send inline bot @username in PM...")
                 return
             if subname == "exadd":
                 cur_mode = EXEMPT_DEFAULT_TYPE.get((user_id, chat_id), "both")
@@ -8666,11 +8792,11 @@ async def _check_and_wipe_inline_bot(
     if not matched:
         return False
 
-    # Enforce exemption ONLY for Group Owner and Anonymous Admins (applies to regular admins & members)
-    tg_role, _, _ = await AUTH_SERVICE.get_telegram_role(
+    # Exempt ONLY Group Owner, Anonymous Admins, and explicitly Authorized Admins (/addadmin)
+    _allowed_mgr, eff_role, _ = await AUTH_SERVICE.check_manager_authorization(
         bot, chat_id, int(user.id), sender_chat_id=sender_chat_id
     )
-    if tg_role in ("owner", "anon_admin"):
+    if eff_role in ("owner", "anon_admin", "authorized_admin"):
         return False
 
     METRICS["violations_handled"] += 1
@@ -8736,14 +8862,17 @@ def _parse_inline_blocklist_targets(args_str: str, reply_msg: Optional[Message] 
 
 @router.message(Command("addblocklist", ignore_case=True))
 async def handle_addblocklist(message: Message, command: CommandObject, bot: Bot) -> None:
-    """Blocks specific inline bots via `/addblocklist inline:@PsstRobot` (exempts Owner & Anonymous Admin)."""
+    """Blocks specific inline bots via `/addblocklist inline:@PsstRobot`."""
     if message.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
         return
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else 0
     sender_chat_id = message.sender_chat.id if message.sender_chat else None
-    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
-        await send_ephemeral(message, "❌ Only authorized admins can manage the group blocklist.")
+    if not await check_can_manage_inline_blocklist(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(
+            message,
+            "❌ Only Authorized Admins (/addadmin), Anonymous Admins, or the Group Owner can manage the inline blocklist.",
+        )
         return
 
     await wipe_trigger(message)
@@ -8764,7 +8893,8 @@ async def handle_addblocklist(message: Message, command: CommandObject, bot: Bot
         DatabaseService.save_settings_background(chat_id, chat_title, settings)
         await message.answer(
             "🤖 <b>Auto-Delete Inline Bots:</b> 🟢 <b>ON</b>\n"
-            "<i>Inline messages from all bots will be deleted for members &amp; admins (Owner &amp; Anonymous Admins exempt).</i>",
+            "<i>Inline messages from all bots will be deleted for members &amp; ordinary admins "
+            "(Owner, Anonymous Admins &amp; Authorized Admins exempt).</i>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -8784,7 +8914,7 @@ async def handle_addblocklist(message: Message, command: CommandObject, bot: Bot
         added_fmt = ", ".join(f"<code>@{html.escape(x)}</code>" for x in added)
         await message.answer(
             f"✅ Added {added_fmt} to inline bot blocklist.\n"
-            "<i>Applies to members &amp; admins (Group Owner &amp; Anonymous Admins exempt).</i>",
+            "<i>Applies to members &amp; ordinary admins (Owner, Anonymous Admins &amp; Authorized Admins exempt).</i>",
             parse_mode=ParseMode.HTML,
         )
     else:
@@ -8799,8 +8929,11 @@ async def handle_removeblocklist(message: Message, command: CommandObject, bot: 
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else 0
     sender_chat_id = message.sender_chat.id if message.sender_chat else None
-    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
-        await send_ephemeral(message, "❌ Only authorized admins can manage the group blocklist.")
+    if not await check_can_manage_inline_blocklist(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(
+            message,
+            "❌ Only Authorized Admins (/addadmin), Anonymous Admins, or the Group Owner can remove from the inline blocklist.",
+        )
         return
 
     await wipe_trigger(message)
@@ -8867,7 +9000,7 @@ async def handle_blocklist_view(message: Message, bot: Bot) -> None:
     await message.answer(
         "🤖 <b>Inline Bot Blocklist</b>\n"
         f"• <b>Auto-Delete All Inline Bots:</b> {'🟢 ON' if auto_on else '⚪ OFF'} (<code>/delinline</code>)\n"
-        f"• <b>Exempt:</b> Group Owner &amp; Anonymous Admins\n\n"
+        f"• <b>Exempt:</b> Group Owner, Anonymous Admins &amp; Authorized Admins\n\n"
         f"<b>Blocked Inline Bots ({len(bl)}):</b>\n{items}",
         parse_mode=ParseMode.HTML,
     )
@@ -8881,8 +9014,11 @@ async def handle_delinline(message: Message, command: CommandObject, bot: Bot) -
     chat_id = message.chat.id
     user_id = message.from_user.id if message.from_user else 0
     sender_chat_id = message.sender_chat.id if message.sender_chat else None
-    if not await check_can_setup_bot(bot, chat_id, user_id, sender_chat_id):
-        await send_ephemeral(message, "❌ Only authorized admins can configure inline bot auto-delete.")
+    if not await check_can_manage_inline_blocklist(bot, chat_id, user_id, sender_chat_id):
+        await send_ephemeral(
+            message,
+            "❌ Only Authorized Admins (/addadmin), Anonymous Admins, or the Group Owner can configure inline bot auto-delete.",
+        )
         return
 
     await wipe_trigger(message)
@@ -8904,7 +9040,8 @@ async def handle_delinline(message: Message, command: CommandObject, bot: Bot) -
     await message.answer(
         f"🤖 <b>Auto-Delete Inline Bots:</b> {'🟢 <b>ON</b>' if new_val else '⚪ <b>OFF</b>'}\n"
         + (
-            "<i>All via-bot inline messages from members &amp; regular admins will be auto-deleted (Owner &amp; Anonymous Admins exempt).</i>"
+            "<i>All via-bot inline messages from members &amp; ordinary admins will be auto-deleted "
+            "(Owner, Anonymous Admins &amp; Authorized Admins exempt).</i>"
             if new_val
             else "<i>Automatic deletion of all inline bot messages is now disabled (specific /addblocklist entries still apply if set).</i>"
         ),
@@ -9199,6 +9336,8 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             )
         elif subname == "admadd":
             authorized = await check_can_manage_promote_powers(bot, chat_id, user_id)
+        elif subname == "inlbladd":
+            authorized = await check_can_manage_inline_blocklist(bot, chat_id, user_id, is_dm=True)
         else:
             authorized = await check_can_setup_bot(bot, chat_id, user_id, is_dm=True)
         if not authorized:
@@ -9368,6 +9507,41 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
             DatabaseService.save_settings_background(chat_id, chat_title, s)
             text = format_admsel_text(chat_title, s, target_id, target_name=target_name, target_username=target_username)
             kb = generate_admsel_keyboard(chat_id, target_id, s, is_dm=True)
+            await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
+            return
+
+        if subname == "inlbladd":
+            await ensure_chat_settings_loaded(chat_id)
+            s_bl = CHAT_SETTINGS[chat_id]
+            title_bl = await get_cached_chat_title(bot, chat_id)
+            _is_inl, _target_all, targets = _parse_inline_blocklist_targets(custom_text)
+            if not targets and custom_text:
+                targets = [
+                    tok.strip().lstrip("@").lower()
+                    for tok in re.split(r"[\s,]+", custom_text)
+                    if tok.strip() and tok.strip().lstrip("@").replace("_", "").isalnum()
+                ]
+            if not targets:
+                PENDING_CUSTOM_INPUT[user_id] = (chat_id, subname)
+                await send_or_replace_dm_settings(
+                    bot,
+                    user_id,
+                    "❌ <b>Invalid inline bot!</b> Send a valid bot username like <code>@PsstRobot</code> or numeric bot ID.\n<i>Send /cancel to abort.</i>",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:menu:blocks:{chat_id}")]
+                    ]),
+                )
+                return
+            bl = list(s_bl.get("inline_bot_blocklist") or [])
+            existing = {str(x).strip().lstrip("@").lower() for x in bl if str(x).strip()}
+            for t in targets:
+                if t not in existing:
+                    bl.append(t)
+                    existing.add(t)
+            s_bl["inline_bot_blocklist"] = bl
+            DatabaseService.save_settings_background(chat_id, title_bl, s_bl)
+            text = format_blocks_text(title_bl, s_bl)
+            kb = generate_blocks_keyboard(chat_id, is_dm=True)
             await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
             return
 
