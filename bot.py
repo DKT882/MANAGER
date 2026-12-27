@@ -3987,6 +3987,7 @@ def generate_settings_page1_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
     spam_badge = " 🟢" if s.get("antispam_enabled", True) else " ⚪"
     flood_badge = " 🟢" if s.get("flood_protection", True) else " ⚪"
     warn_badge = " 🟢" if s.get("auto_warn_enabled", True) else " ⚪"
+    inline_badge = " 🟢" if (s.get("auto_delete_inline_bots") or s.get("inline_bot_blocklist")) else ""
 
     buttons = [
         # Row 1
@@ -4041,6 +4042,7 @@ def generate_settings_page1_keyboard(chat_id: int, is_dm: bool = False) -> Inlin
         # Row 11
         [
             InlineKeyboardButton(text="🗑️ Deleting Messages", callback_data=f"{prefix}menu:delmsgs:{chat_id}"),
+            InlineKeyboardButton(text=f"🤖 Inline Bots{inline_badge}", callback_data=f"{prefix}menu:inlinebl:{chat_id}"),
         ],
         # Row 12 (Language button replaced with Switch Group)
         [
@@ -4734,6 +4736,58 @@ def generate_admincall_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyb
     ])
 
 
+def format_inlinebl_text(chat_title: str, s: Dict[str, Any]) -> str:
+    inl_st = "🟢 ON" if s.get("auto_delete_inline_bots") else "⚪ OFF"
+    inl_list = [str(x).strip().lstrip("@").lower() for x in (s.get("inline_bot_blocklist", []) or []) if str(x).strip()]
+    inl_preview = ", ".join(f"<code>@{html.escape(x)}</code>" for x in inl_list[:15]) if inl_list else "<i>None</i>"
+    if len(inl_list) > 15:
+        inl_preview += f" <i>(+{len(inl_list) - 15} more)</i>"
+    return (
+        f"<b>{html.escape(chat_title)}</b>\n"
+        "🤖 <b>Inline &amp; Whisper Bots Blocklist</b>\n"
+        "Auto-delete inline &amp; whisper bot messages (e.g. <code>@PsstRobot</code>) sent by members &amp; ordinary admins.\n"
+        "<i>Exempt: Group Owner, Anonymous Admins &amp; Authorized Admins (/addadmin).</i>\n\n"
+        f"• <b>All Inline / Whisper Bots:</b> {inl_st}\n"
+        f"• <b>Blocked Specific Bots ({len(inl_list)}):</b> {inl_preview}\n\n"
+        "<i>Toggle <b>All</b> below to delete every inline/whisper bot, or tap ➕ Add Inline Bot for specific bots.</i>"
+    )
+
+
+def generate_inlinebl_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboardMarkup:
+    prefix = "dm:" if is_dm else "set:"
+    s = CHAT_SETTINGS[chat_id]
+    inl_st = "🟢 ON" if s.get("auto_delete_inline_bots") else "⚪ OFF"
+    inl_list = [str(x).strip().lstrip("@").lower() for x in (s.get("inline_bot_blocklist", []) or []) if str(x).strip()]
+
+    rows: List[List[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"🌐 All (Inline & Whisper Bots): {inl_st}",
+                callback_data=f"{prefix}toggle:auto_delete_inline_bots:{chat_id}:inlinebl",
+            )
+        ],
+    ]
+    action_row: List[InlineKeyboardButton] = [
+        InlineKeyboardButton(text="➕ Add Inline Bot", callback_data=f"{prefix}cust:inlbladd:{chat_id}")
+    ]
+    if inl_list:
+        action_row.append(InlineKeyboardButton(text="🧹 Clear Inline List", callback_data=f"{prefix}inlblclr:{chat_id}"))
+    rows.append(action_row)
+
+    rem_row: List[InlineKeyboardButton] = []
+    for idx, bot_name in enumerate(inl_list[:8]):
+        lbl = f"❌ @{bot_name}"[:24]
+        rem_row.append(InlineKeyboardButton(text=lbl, callback_data=f"{prefix}inlblrem:{chat_id}:{idx}"))
+        if len(rem_row) == 2:
+            rows.append(rem_row)
+            rem_row = []
+    if rem_row:
+        rows.append(rem_row)
+
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data=f"{prefix}page:1:{chat_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def format_blocks_text(chat_title: str, s: Dict[str, Any]) -> str:
     st = "🟢 Enabled" if s.get("blacklist_enabled", True) else "🔴 Disabled"
     cnt = len(s.get("blacklisted_users", []))
@@ -4748,7 +4802,7 @@ def format_blocks_text(chat_title: str, s: Dict[str, Any]) -> str:
         "Automatically ban blacklisted users and delete blocked inline bot messages "
         "(applies to members &amp; ordinary admins; Owner, Anonymous Admins &amp; Authorized Admins exempt).\n\n"
         f"• <b>User Blacklist:</b> {st} (<code>{cnt}</code>)\n"
-        f"• <b>Auto-Delete All Inline Bots:</b> {inl_st} (<code>/delinline</code>)\n"
+        f"• <b>All Inline / Whisper Bots:</b> {inl_st} (<code>/delinline</code>)\n"
         f"• <b>Blocked Inline Bots ({len(inl_list)}):</b> {inl_preview}\n\n"
         "<i>Tap ➕ Add Inline Bot below or use <code>/addblocklist inline:@Bot</code> &amp; <code>/removeblocklist inline</code>.</i>"
     )
@@ -4763,7 +4817,7 @@ def generate_blocks_keyboard(chat_id: int, is_dm: bool = False) -> InlineKeyboar
 
     rows: List[List[InlineKeyboardButton]] = [
         [InlineKeyboardButton(text=f"🛡️ Blacklist: {st}", callback_data=f"{prefix}toggle:blacklist_enabled:{chat_id}:blocks")],
-        [InlineKeyboardButton(text=f"🤖 Auto-Delete Inline: {inl_st}", callback_data=f"{prefix}toggle:auto_delete_inline_bots:{chat_id}:blocks")],
+        [InlineKeyboardButton(text=f"🌐 All (Inline & Whisper Bots): {inl_st}", callback_data=f"{prefix}toggle:auto_delete_inline_bots:{chat_id}:blocks")],
     ]
     action_row: List[InlineKeyboardButton] = [
         InlineKeyboardButton(text="➕ Add Inline Bot", callback_data=f"{prefix}cust:inlbladd:{chat_id}")
@@ -6823,6 +6877,8 @@ def render_submenu(subname: str, chat_title: str, s: Dict[str, Any], chat_id: in
         return format_admincall_text(chat_title, s), generate_admincall_keyboard(chat_id, is_dm=is_dm)
     elif subname == "blocks":
         return format_blocks_text(chat_title, s), generate_blocks_keyboard(chat_id, is_dm=is_dm)
+    elif subname == "inlinebl":
+        return format_inlinebl_text(chat_title, s), generate_inlinebl_keyboard(chat_id, is_dm=is_dm)
     elif subname == "media":
         return format_media_text(chat_title, s), generate_media_keyboard(chat_id, is_dm=is_dm)
     elif subname == "porn":
@@ -7103,6 +7159,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             return
     elif (
         action in ("inlblrem", "inlblclr")
+        or (action == "menu" and subname == "inlinebl")
         or (action == "toggle" and len(parts) > 2 and parts[2] == "auto_delete_inline_bots")
         or (action == "cust" and subname == "inlbladd")
     ):
@@ -7937,8 +7994,8 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
             toast_txt = f"Removed @{removed_bot} from inline blocklist."
         else:
             toast_txt = "Inline bot entry already removed."
-        text = format_blocks_text(chat_title, s)
-        kb = generate_blocks_keyboard(chat_id, is_dm=is_dm)
+        text = format_inlinebl_text(chat_title, s)
+        kb = generate_inlinebl_keyboard(chat_id, is_dm=is_dm)
         try:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
@@ -7949,8 +8006,8 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
     if action == "inlblclr":
         s["inline_bot_blocklist"] = []
         DatabaseService.save_settings_background(chat_id, chat_title, s)
-        text = format_blocks_text(chat_title, s)
-        kb = generate_blocks_keyboard(chat_id, is_dm=is_dm)
+        text = format_inlinebl_text(chat_title, s)
+        kb = generate_inlinebl_keyboard(chat_id, is_dm=is_dm)
         try:
             await query.message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
         except Exception:
@@ -8015,7 +8072,7 @@ async def handle_settings_callback(query: CallbackQuery, bot: Bot) -> None:
                     "<i>You can send multiple separated by spaces or commas.\n"
                     "Applies to members &amp; ordinary admins (Owner, Anonymous Admins &amp; Authorized Admins exempt).</i>",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:menu:blocks:{chat_id}")]
+                        [InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:menu:inlinebl:{chat_id}")]
                     ]),
                 )
                 await query.answer("Send inline bot @username in PM...")
@@ -9528,7 +9585,7 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                     user_id,
                     "❌ <b>Invalid inline bot!</b> Send a valid bot username like <code>@PsstRobot</code> or numeric bot ID.\n<i>Send /cancel to abort.</i>",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:menu:blocks:{chat_id}")]
+                        [InlineKeyboardButton(text="❌ Cancel", callback_data=f"dm:menu:inlinebl:{chat_id}")]
                     ]),
                 )
                 return
@@ -9540,8 +9597,8 @@ async def handle_dm_custom_text(message: Message, bot: Bot) -> None:
                     existing.add(t)
             s_bl["inline_bot_blocklist"] = bl
             DatabaseService.save_settings_background(chat_id, title_bl, s_bl)
-            text = format_blocks_text(title_bl, s_bl)
-            kb = generate_blocks_keyboard(chat_id, is_dm=True)
+            text = format_inlinebl_text(title_bl, s_bl)
+            kb = generate_inlinebl_keyboard(chat_id, is_dm=True)
             await send_or_replace_dm_settings(bot, user_id, text, reply_markup=kb)
             return
 

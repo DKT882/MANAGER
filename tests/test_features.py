@@ -1337,6 +1337,22 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
                 bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"] = False
 
                 with patch.object(bot, "send_or_replace_dm_settings", new=AsyncMock()) as dm_mock:
+                    # Page 1 DM Settings exposes 🤖 Inline Bots button directly
+                    p1_kb = bot.generate_settings_page1_keyboard(chat_id, is_dm=True)
+                    p1_cbs = [b.callback_data for r in p1_kb.inline_keyboard for b in r]
+                    self.assertIn(f"dm:menu:inlinebl:{chat_id}", p1_cbs)
+
+                    # Authorized Admin (103) opens inlinebl submenu & toggles 🌐 All (Inline & Whisper Bots)
+                    q_tog_all = MagicMock(
+                        data=f"dm:toggle:auto_delete_inline_bots:{chat_id}:inlinebl",
+                        from_user=SimpleNamespace(id=103, full_name="AuthAdmin", username="authadm"),
+                        answer=AsyncMock(),
+                        message=MagicMock(chat=SimpleNamespace(id=103, type=ChatType.PRIVATE), sender_chat=None, message_id=19, edit_text=AsyncMock()),
+                    )
+                    await bot.handle_settings_callback(q_tog_all, mock_bot)
+                    self.assertTrue(bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"])
+                    bot.CHAT_SETTINGS[chat_id]["auto_delete_inline_bots"] = False
+
                     # Authorized Admin (103) opens cust:inlbladd & adds @PsstRobot + @vid via DM
                     q_add_auth = MagicMock(
                         data=f"dm:cust:inlbladd:{chat_id}",
@@ -1355,6 +1371,7 @@ class TestAcceptedMembersAndPMWelcome(unittest.TestCase):
                     self.assertEqual(bot.CHAT_SETTINGS[chat_id]["inline_bot_blocklist"], ["psstrobot", "vid"])
                     kb_blocks = dm_mock.await_args.kwargs["reply_markup"]
                     blk_btn_texts = [b.text for r in kb_blocks.inline_keyboard for b in r]
+                    self.assertIn("🌐 All (Inline & Whisper Bots): ⚪ OFF", blk_btn_texts)
                     self.assertIn("➕ Add Inline Bot", blk_btn_texts)
                     self.assertIn("❌ @psstrobot", blk_btn_texts)
                     self.assertIn("🧹 Clear Inline List", blk_btn_texts)
