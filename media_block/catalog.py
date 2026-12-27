@@ -262,12 +262,12 @@ ALL_CATEGORIES: Tuple[MediaCategorySpec, ...] = (
         page=3,
         icon="😀",
         label="Animated Emoji",
-        description="Client-side enlarged/animated single-emoji effects.",
-        api_supported=False,
-        delete_supported=False,
+        description="Standalone single Unicode emoji messages (e.g. 😂, ❤️, 🔥).",
+        api_supported=True,
+        delete_supported=True,
         limitation_note=(
-            "Telegram Bot API does not expose client-side single-emoji animation metadata "
-            "on standard Unicode text. Use Dice (🎲) or Premium Emoji (👾) instead."
+            "Matches when a user sends exactly one standalone emoji with no extra text, "
+            "spaces, numbers, symbols, or multiple emojis."
         ),
     ),
     MediaCategorySpec(

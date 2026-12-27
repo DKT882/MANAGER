@@ -26,6 +26,7 @@ from media_block import (
     handle_media_block_callback,
     has_any_active_media_rule,
     inspect_uppercase,
+    is_single_unicode_emoji,
     migrate_legacy_media_settings,
     resolve_overlapping_rules,
     set_category_punishment,
@@ -136,11 +137,9 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(PAGE_CATEGORIES[1]), 9)
         self.assertEqual(len(PAGE_CATEGORIES[2]), 10)
         self.assertEqual(len(PAGE_CATEGORIES[3]), 10)
-        self.assertFalse(CATEGORY_MAP["anim_emoji"].api_supported)
-        self.assertFalse(CATEGORY_MAP["anim_emoji"].delete_supported)
         for key, spec in CATEGORY_MAP.items():
-            if key != "anim_emoji":
-                self.assertTrue(spec.api_supported)
+            self.assertTrue(spec.api_supported)
+            self.assertTrue(spec.delete_supported)
 
     def test_all_29_categories_positive_and_negative_detection(self):
         # Plain text triggers zero categories
@@ -200,6 +199,8 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
             ("audio", make_msg(audio=SimpleNamespace(file_unique_id="au1")), make_msg(voice=SimpleNamespace(file_unique_id="vo1"))),
             ("round_video", make_msg(video_note=SimpleNamespace(file_unique_id="vn1")), make_msg(video=SimpleNamespace(file_unique_id="v1"))),
             ("anim_games", make_msg(dice=SimpleNamespace(emoji="🎲", value=6)), make_msg(game=SimpleNamespace(title="Chess"))),
+            ("anim_emoji", make_msg(text="😂"), make_msg(text="😂😂")),
+            ("anim_emoji", make_msg(text="❤️‍🔥"), make_msg(text="😂 hello")),
             ("prem_emoji", make_msg(caption="Look", caption_entities=[SimpleNamespace(type="custom_emoji")]), make_msg(text="😀🔥👍")),
             ("polls", make_msg(poll=SimpleNamespace(question="Vote?")), make_msg(text="Poll option A or B")),
             ("checklist", make_msg(checklist=SimpleNamespace(title="Tasks")), make_msg(text="- [ ] task 1")),
@@ -227,8 +228,26 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("spoiler_media", sp_photo_cats)
         self.assertIn("photo", sp_photo_cats)
 
-        # Animated Emoji never produces false positives on Unicode emojis
-        self.assertEqual(classify_message_categories(make_msg(text="🔥")), [])
+        # Single Unicode Emoji positives & strict negative guards
+        for single in ("😂", "❤️", "🔥", "👍🏻", "👨‍👩‍👧‍👦", "❤️‍🔥", "🇮🇳", "1️⃣", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", " 😂 "):
+            with self.subTest(single_emoji=single):
+                self.assertTrue(is_single_unicode_emoji(single))
+                self.assertEqual(classify_message_categories(make_msg(text=single)), ["anim_emoji"])
+        for non_single in (
+            "😂😂", "😂 👍", "😂 hi", "hi 😂", "😂!", "1", "123", "A", "?", "!", "©", "✓", "", "   ",
+        ):
+            with self.subTest(non_single=non_single):
+                self.assertFalse(is_single_unicode_emoji(non_single))
+                self.assertNotIn("anim_emoji", classify_message_categories(make_msg(text=non_single)))
+        # Photo with single-emoji caption or custom_emoji entity must NOT trigger anim_emoji
+        self.assertNotIn(
+            "anim_emoji",
+            classify_message_categories(make_msg(photo=[SimpleNamespace(file_unique_id="p1")], caption="😂")),
+        )
+        self.assertNotIn(
+            "anim_emoji",
+            classify_message_categories(make_msg(text="😂", entities=[SimpleNamespace(type="custom_emoji")])),
+        )
 
         # Uppercase custom threshold inspection
         self.assertFalse(inspect_uppercase("READ THIS NOW", min_letters=12, min_percent=80))
@@ -517,6 +536,22 @@ class MediaBlockSystemTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "check_admin_rights", new=AsyncMock(return_value=False)):
             await bot.edited_message_media_interceptor(edited_caps, fake_bot)
         fake_bot.restrict_chat_member.assert_awaited_once()
+
+        # Standalone single emoji blocked when anim_emoji enabled; double emoji or emoji+text allowed
+        set_category_punishment(bot.CHAT_SETTINGS[self.chat_a], "anim_emoji", "warn")
+        toggle_category_delete(bot.CHAT_SETTINGS[self.chat_a], "anim_emoji")
+        single_emo = make_msg(chat_id=self.chat_a, user_id=5007, msg_id=2004, text="😂")
+        double_emo = make_msg(chat_id=self.chat_a, user_id=5007, msg_id=2005, text="😂😂")
+        text_emo = make_msg(chat_id=self.chat_a, user_id=5007, msg_id=2006, text="😂 lol")
+        with patch.object(bot, "check_admin_rights", new=AsyncMock(return_value=False)), \
+             patch.object(bot.PROFILE_INSPECTOR, "get_profile", new=AsyncMock(return_value=ProfileSnapshot(user_id=5007, bio_available=False, channel_available=False))):
+            await bot.message_media_and_link_interceptor(single_emo, fake_bot)
+            await bot.message_media_and_link_interceptor(double_emo, fake_bot)
+            await bot.message_media_and_link_interceptor(text_emo, fake_bot)
+        single_emo.delete.assert_awaited_once()
+        double_emo.delete.assert_not_awaited()
+        text_emo.delete.assert_not_awaited()
+        self.assertEqual(bot.WARN_CACHE[self.chat_a][5007], 1)
 
     async def test_message_scheduler_keyboards_not_classified_as_widgets(self):
         from message_scheduler.models import build_aiogram_keyboard

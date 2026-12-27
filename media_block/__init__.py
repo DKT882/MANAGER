@@ -26,7 +26,7 @@ from .catalog import (
     set_category_punishment,
     toggle_category_delete,
 )
-from .detector import classify_message_categories, inspect_uppercase
+from .detector import classify_message_categories, inspect_uppercase, is_single_unicode_emoji
 from .enforcement import (
     AlbumModerationCoordinator,
     evaluate_and_enforce_media_block,
@@ -58,6 +58,7 @@ __all__ = [
     "classify_message_categories",
     "compute_telegram_until_date",
     "evaluate_and_enforce_media_block",
+    "is_single_unicode_emoji",
     "format_media_block_text",
     "format_media_durations_text",
     "generate_media_block_keyboard",

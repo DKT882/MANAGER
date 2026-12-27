@@ -5,9 +5,144 @@ Inspects each Telegram Message once using official metadata without media downlo
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 from aiogram.types import Message
+
+# BMP codepoints with default Unicode Emoji_Presentation=Yes (require no \uFE0F)
+_BMP_DEFAULT_EMOJI: FrozenSet[int] = frozenset({
+    0x231A, 0x231B, 0x23E9, 0x23EA, 0x23EB, 0x23EC, 0x23F0, 0x23F3,
+    0x25FD, 0x25FE, 0x2614, 0x2615,
+    *range(0x2648, 0x2654),
+    0x267F, 0x2693, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE,
+    0x26C4, 0x26C5, 0x26CE, 0x26D4, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26FA, 0x26FD,
+    0x2705, 0x270A, 0x270B, 0x2728, 0x274C, 0x274E, 0x2753, 0x2754, 0x2755, 0x2757,
+    0x2795, 0x2796, 0x2797, 0x27B0, 0x27BF,
+    0x2B1B, 0x2B1C, 0x2B50, 0x2B55,
+})
+
+# High-plane single emoji codepoint blocks (excluding Regional Indicators 0x1F1E6..0x1F1FF handled as pairs)
+def _is_high_plane_emoji(cp: int) -> bool:
+    return (
+        cp == 0x1F004
+        or cp == 0x1F0CF
+        or (0x1F170 <= cp <= 0x1F19A)
+        or (0x1F201 <= cp <= 0x1F251)
+        or (0x1F300 <= cp <= 0x1F6FF)
+        or (0x1F7E0 <= cp <= 0x1F7EB)
+        or cp == 0x1F7F0
+        or (0x1F900 <= cp <= 0x1FAFF)
+    )
+
+
+def _is_bmp_vs16_emoji(cp: int) -> bool:
+    return (
+        cp in (0x00A9, 0x00AE, 0x203C, 0x2049, 0x2122, 0x2139, 0x24C2, 0x2934, 0x2935, 0x3030, 0x303D, 0x3297, 0x3299)
+        or (0x2194 <= cp <= 0x21AA)
+        or (0x231A <= cp <= 0x23FA)
+        or (0x25AA <= cp <= 0x25FE)
+        or (0x2600 <= cp <= 0x27BF)
+        or (0x2B05 <= cp <= 0x2B55)
+    )
+
+
+def _consume_single_emoji_atom(s: str, idx: int) -> int:
+    """Consumes one base emoji atom (+ optional VS16 + optional Fitzpatrick skin tone). Returns next index or -1."""
+    n = len(s)
+    if idx >= n:
+        return -1
+    cp = ord(s[idx])
+
+    if _is_high_plane_emoji(cp):
+        j = idx + 1
+        if j < n and ord(s[j]) == 0xFE0F:
+            j += 1
+        if j < n and (0x1F3FB <= ord(s[j]) <= 0x1F3FF):
+            j += 1
+        return j
+
+    if cp in _BMP_DEFAULT_EMOJI:
+        j = idx + 1
+        if j < n and ord(s[j]) == 0xFE0F:
+            j += 1
+        if j < n and (0x1F3FB <= ord(s[j]) <= 0x1F3FF):
+            j += 1
+        return j
+
+    if _is_bmp_vs16_emoji(cp) and (idx + 1) < n and ord(s[idx + 1]) == 0xFE0F:
+        j = idx + 2
+        if j < n and (0x1F3FB <= ord(s[j]) <= 0x1F3FF):
+            j += 1
+        return j
+
+    return -1
+
+
+def is_single_unicode_emoji(text: Optional[str]) -> bool:
+    """
+    Returns True ONLY when text consists of exactly ONE standalone Unicode emoji grapheme
+    (supporting skin-tone modifiers, country flags, keycaps, subdivision flags, and ZWJ sequences),
+    with no extra text, numbers, symbols, whitespace inside, or multiple emojis.
+    """
+    if not text:
+        return False
+    s = text.strip()
+    n = len(s)
+    if n == 0 or n > 24 or any(ch.isspace() for ch in s):
+        return False
+
+    cp0 = ord(s[0])
+
+    # 1. Country / Regional Flag pair (exact length 2 regional indicators)
+    if 0x1F1E6 <= cp0 <= 0x1F1FF:
+        return n == 2 and (0x1F1E6 <= ord(s[1]) <= 0x1F1FF)
+
+    # 2. Keycap sequence: [0-9#*] + optional \uFE0F + \u20E3
+    if s[0] in "0123456789#*":
+        if n == 2 and ord(s[1]) == 0x20E3:
+            return True
+        if n == 3 and ord(s[1]) == 0xFE0F and ord(s[2]) == 0x20E3:
+            return True
+        return False
+
+    # 3. Subdivision flag sequence: 🏴 + tag chars + cancel tag (\U000E007F)
+    if cp0 == 0x1F3F4 and n >= 3 and ord(s[-1]) == 0xE007F:
+        return all(0xE0020 <= ord(ch) <= 0xE007E for ch in s[1:-1])
+
+    # 4. Single emoji grapheme (+ optional ZWJ-linked emoji atoms)
+    i = _consume_single_emoji_atom(s, 0)
+    if i < 0:
+        return False
+    while i < n:
+        if ord(s[i]) != 0x200D:
+            return False
+        next_idx = _consume_single_emoji_atom(s, i + 1)
+        if next_idx < 0:
+            return False
+        i = next_idx
+    return True
+
+
+def _is_standalone_single_emoji_message(message: Message) -> bool:
+    if getattr(message, "caption", None):
+        return False
+    txt = getattr(message, "text", None)
+    if not txt:
+        return False
+    for attr in (
+        "photo", "video", "animation", "sticker", "document", "voice", "audio",
+        "video_note", "dice", "poll", "checklist", "game", "contact", "location",
+        "venue", "story", "reply_to_story", "live_photo", "invoice",
+        "successful_payment", "giveaway", "rich_message", "web_app_data", "paid_media",
+    ):
+        if getattr(message, attr, None) is not None:
+            return False
+    for ent in getattr(message, "entities", None) or ():
+        etype = getattr(ent, "type", None)
+        etype_s = getattr(etype, "value", etype)
+        if etype_s in ("custom_emoji", "url", "text_link", "bot_command", "mention", "hashtag", "cashtag", "email", "phone_number", "text_mention"):
+            return False
+    return is_single_unicode_emoji(txt)
 
 
 def inspect_uppercase(
@@ -148,7 +283,9 @@ def classify_message_categories(
     if getattr(message, "dice", None) is not None:
         matched.append("anim_games")
 
-    # Note: anim_emoji is intentionally NOT guessed from plain Unicode emoji text (Telegram Bot API limitation)
+    # Standalone single Unicode emoji (enlarged & animated natively by Telegram clients)
+    if _is_standalone_single_emoji_message(message):
+        matched.append("anim_emoji")
 
     if getattr(message, "poll", None) is not None:
         matched.append("polls")
