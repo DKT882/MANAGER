@@ -429,3 +429,41 @@ class MTProtoBotClient:
             "personal_channel_title": channel_title,
             "personal_channel_username": channel_username,
         }
+
+    async def pin_message_extract_notif(
+        self,
+        chat_id: int,
+        message_id: int,
+        aiogram_bot: Any = None,
+    ) -> Tuple[bool, Optional[int]]:
+        """
+        Pins a group message via MTProto UpdatePinnedMessageRequest and extracts the exact
+        Telegram MessageActionPinMessage service notification message ID if returned in Updates.
+        Returns (pinned_ok, service_notif_message_id_or_none).
+        """
+        if not self.is_configured:
+            return False, None
+        try:
+            entity = await self.resolve_chat_entity(int(chat_id), aiogram_bot=aiogram_bot)
+            res = await self._client(
+                functions.messages.UpdatePinnedMessageRequest(
+                    peer=entity,
+                    id=int(message_id),
+                    silent=True,
+                )
+            )
+            notif_id: Optional[int] = None
+            candidates = list(getattr(res, "updates", None) or ())
+            if getattr(res, "message", None):
+                candidates.append(res)
+            for upd in candidates:
+                msg_obj = getattr(upd, "message", None)
+                if msg_obj is not None and isinstance(getattr(msg_obj, "action", None), types.MessageActionPinMessage):
+                    mid = getattr(msg_obj, "id", None)
+                    if mid is not None and int(mid) != int(message_id):
+                        notif_id = int(mid)
+                        break
+            return True, notif_id
+        except Exception as e:
+            logger.debug("MTProto pin_message_extract_notif fallback for chat %s: %s", chat_id, e)
+            return False, None

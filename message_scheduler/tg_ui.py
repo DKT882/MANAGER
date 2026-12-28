@@ -55,6 +55,7 @@ def _new_draft(chat_id: int, creator_id: int) -> Dict[str, Any]:
         "delete_previous": False,
         "auto_reply": False,
         "pin_message": False,
+        "delete_pin_notif": False,
         "duration_enabled": True,
         "duration_mode": "FIXED",
         "fixed_seconds": 60,
@@ -150,6 +151,7 @@ def format_schededit_text(chat_title: str, draft: Dict[str, Any]) -> str:
         f"• <b>Duration:</b> <code>{dur_lbl}</code>\n"
         f"• <b>Auto Reply:</b> {'🟢 ON' if draft.get('auto_reply') else '⚪ OFF'}\n"
         f"• <b>Pin Message:</b> {'🟢 ON' if draft.get('pin_message') else '⚪ OFF'}\n"
+        f"• <b>Del Pin Notif:</b> {'🟢 ON' if draft.get('delete_pin_notif') else '⚪ OFF'}\n"
         f"• <b>Target Keywords:</b> <code>{kw_lbl}</code>"
     )
 
@@ -159,6 +161,7 @@ def generate_schededit_keyboard(chat_id: int, draft: Dict[str, Any]) -> InlineKe
     dur_lbl = "🟢 ON" if draft.get("duration_enabled") else "⚪ OFF"
     rep_lbl = "🟢 ON" if draft.get("auto_reply") else "⚪ OFF"
     pin_lbl = "🟢 ON" if draft.get("pin_message") else "⚪ OFF"
+    dp_lbl = "🟢 ON" if draft.get("delete_pin_notif") else "⚪ OFF"
     kw_lbl = "🟢 ON" if draft.get("keywords_enabled") else "⚪ OFF"
     lp_lbl = "🟢 ON" if not bool(draft.get("message", {}).get("disable_web_page_preview", False)) else "⚪ OFF"
     btn_cnt = sum(len(r) for r in (draft.get("message", {}).get("buttons") or []))
@@ -186,6 +189,9 @@ def generate_schededit_keyboard(chat_id: int, draft: Dict[str, Any]) -> InlineKe
         ],
         [
             InlineKeyboardButton(text=f"📌 Pin: {pin_lbl}", callback_data=f"ms:dtog:{chat_id}:pin"),
+            InlineKeyboardButton(text=f"🧹 Del Pin Notif: {dp_lbl}", callback_data=f"ms:dtog:{chat_id}:delpin"),
+        ],
+        [
             InlineKeyboardButton(text="👁️ Preview Message", callback_data=f"ms:prev:{chat_id}"),
         ],
         [
@@ -385,6 +391,7 @@ def format_schedview_text(chat_title: str, s: Dict[str, Any], state: Optional[Di
         f"• <b>Auto Reply:</b> {'🟢 ON' if s.get('auto_reply') else '⚪ OFF'}\n"
         f"• <b>Delete Previous:</b> {'🟢 ON' if s.get('delete_previous') else '⚪ OFF'}\n"
         f"• <b>Pin Message:</b> {'🟢 ON' if s.get('pin_message') else '⚪ OFF'}\n"
+        f"• <b>Del Pin Notif:</b> {'🟢 ON' if s.get('delete_pin_notif') else '⚪ OFF'}\n"
         f"• <b>Last Execution:</b> <code>{last_ex}</code>\n"
         f"• <b>Next Execution:</b> <code>{next_ex}</code>"
     )
@@ -563,6 +570,8 @@ async def handle_scheduler_callback(
             draft["auto_reply"] = not bool(draft.get("auto_reply"))
         elif field == "pin":
             draft["pin_message"] = not bool(draft.get("pin_message"))
+        elif field == "delpin":
+            draft["delete_pin_notif"] = not bool(draft.get("delete_pin_notif"))
         elif field == "kw":
             draft["keywords_enabled"] = not bool(draft.get("keywords_enabled"))
         elif field == "linkprev":

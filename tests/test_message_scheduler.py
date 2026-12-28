@@ -857,6 +857,77 @@ class TestSchedulerAuditSecurityAndReliability(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(mock_bot.delete_message.await_count, 4)
             self.assertLess(elapsed, 0.20)
 
+    async def test_auto_delete_pin_notification_mtproto_and_botapi_fallback(self):
+        from message_scheduler.tg_ui import SCHED_DRAFTS, handle_scheduler_callback
+
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock(return_value=SimpleNamespace(message_id=970))
+        mock_bot.delete_message = AsyncMock()
+        mock_bot.pin_chat_message = AsyncMock()
+
+        mock_mtproto = MagicMock()
+        mock_mtproto.is_configured = True
+        mock_mtproto.pin_message_extract_notif = AsyncMock(return_value=(True, 971))
+
+        eng = MessageSchedulerEngine(
+            bot_provider=lambda: mock_bot,
+            eligible_groups_provider=lambda: [-10099],
+            mtproto_client=mock_mtproto,
+        )
+
+        with patch("message_scheduler.engine.DatabaseService.upsert_message_schedule_background"), \
+             patch("message_scheduler.engine.DatabaseService.upsert_schedule_state_background"), \
+             patch("message_scheduler.engine.DatabaseService.insert_schedule_log_background"):
+            SCHED_DRAFTS.clear()
+            q = MagicMock()
+            q.from_user = SimpleNamespace(id=502)
+            q.message = MagicMock()
+            q.message.chat = SimpleNamespace(type="private", id=502)
+            q.message.edit_text = AsyncMock()
+            q.answer = AsyncMock()
+
+            async def _auth(b, cid, uid, **kw):
+                return True
+
+            async def _title(b, cid):
+                return "Pin Group"
+
+            # Toggle Del Pin Notif ON in UI
+            q.data = "ms:dtog:-10099:delpin"
+            await handle_scheduler_callback(q, mock_bot, eng, _auth, _title, {})
+            self.assertTrue(SCHED_DRAFTS[(502, -10099)]["delete_pin_notif"])
+            btn_texts = [b.text for row in q.message.edit_text.call_args.kwargs["reply_markup"].inline_keyboard for b in row]
+            self.assertIn("🧹 Del Pin Notif: 🟢 ON", btn_texts)
+
+            # 1. With MTProto active, pin_message_extract_notif extracts service ID 971 and deletes it directly
+            s_delpin = await eng.create_schedule({
+                "name": "CleanPin",
+                "scope": "GROUP",
+                "chat_id": -10099,
+                "active": True,
+                "pin_message": True,
+                "delete_pin_notif": True,
+                "message": {"msg_type": "text", "text": "Silent Clean Pin"},
+            })
+            res = await eng.execute_delivery(s_delpin["schedule_id"], -10099, trigger_type="DURATION")
+            self.assertTrue(res["ok"])
+            mock_mtproto.pin_message_extract_notif.assert_awaited_once_with(
+                chat_id=-10099, message_id=970, aiogram_bot=mock_bot
+            )
+            mock_bot.delete_message.assert_awaited_once_with(chat_id=-10099, message_id=971)
+            mock_bot.pin_chat_message.assert_not_awaited()
+
+            # 2. Without MTProto, falls back to pin_chat_message and marks cleanup target for F.pinned_message
+            mock_mtproto.is_configured = False
+            mock_bot.delete_message.reset_mock()
+            res2 = await eng.execute_delivery(s_delpin["schedule_id"], -10099, trigger_type="DURATION")
+            self.assertTrue(res2["ok"])
+            mock_bot.pin_chat_message.assert_awaited_once_with(
+                chat_id=-10099, message_id=970, disable_notification=True
+            )
+            self.assertTrue(eng.consume_pin_cleanup_target(-10099, 970))
+            self.assertFalse(eng.consume_pin_cleanup_target(-10099, 970))
+
 
 if __name__ == "__main__":
     unittest.main()

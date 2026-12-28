@@ -998,6 +998,7 @@ MEDIA_COORDINATOR = AlbumModerationCoordinator()
 MESSAGE_SCHEDULER = MessageSchedulerEngine(
     bot_provider=lambda: GLOBAL_BOT,
     eligible_groups_provider=lambda: [cid for cid in CHAT_SETTINGS.keys() if cid < 0],
+    mtproto_client=MTPROTO_CLIENT,
 )
 
 
@@ -2170,7 +2171,7 @@ async def dispatch_private_welcome_dm(
 
 @router.message(
     F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}),
-    F.new_chat_members | F.left_chat_member
+    F.new_chat_members | F.left_chat_member | F.pinned_message
 )
 async def handle_service_messages(message: Message, bot: Bot) -> None:
     """
@@ -2195,8 +2196,13 @@ async def handle_service_messages(message: Message, bot: Bot) -> None:
     if message.left_chat_member:
         await _handle_member_leave_actions(bot, chat_id, message.left_chat_member, chat_title, settings, thread_id=thread_id)
 
-    # 4. Service Message Cleanup
-    if settings.get("clean_service_messages", True):
+    # 4. Service Message Cleanup (includes scheduled pin notification cleanup)
+    pinned_obj = getattr(message, "pinned_message", None)
+    force_pin_cleanup = bool(
+        pinned_obj
+        and MESSAGE_SCHEDULER.consume_pin_cleanup_target(chat_id, int(getattr(pinned_obj, "message_id", 0) or 0))
+    )
+    if force_pin_cleanup or settings.get("clean_service_messages", True):
         try:
             await message.delete()
         except Exception:

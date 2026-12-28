@@ -125,9 +125,12 @@ class MessageSchedulerEngine:
         global_rate_per_sec: Optional[float] = None,
         group_rate_per_min: Optional[int] = None,
         min_group_gap_sec: float = 0.15,
+        mtproto_client: Optional[Any] = None,
     ) -> None:
         self._get_bot = bot_provider
         self._get_eligible_groups = eligible_groups_provider
+        self._mtproto_client = mtproto_client
+        self._pin_cleanup_targets: Deque[Tuple[int, int]] = deque(maxlen=500)
         conc = max_concurrency if max_concurrency is not None else int(os.getenv("SCHEDULER_MAX_CONCURRENCY", "5") or 5)
         self._semaphore = asyncio.Semaphore(max(1, conc))
         self._max_in_flight = max(120, conc * 25)
@@ -176,6 +179,19 @@ class MessageSchedulerEngine:
         self._loop_task: Optional[asyncio.Task] = None
         self._running = False
         self._in_flight: set[asyncio.Task] = set()
+
+    def consume_pin_cleanup_target(self, chat_id: int, message_id: int) -> bool:
+        """Consumes a scheduled pin-cleanup marker when Bot API delivers F.pinned_message."""
+        if not message_id:
+            return False
+        pair = (int(chat_id), int(message_id))
+        if pair in self._pin_cleanup_targets:
+            try:
+                self._pin_cleanup_targets.remove(pair)
+            except ValueError:
+                pass
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Lifecycle & Restart Recovery
@@ -963,17 +979,48 @@ class MessageSchedulerEngine:
 
                 if sent_ids and err_msg is None:
                     if cur_s.get("pin_message"):
-                        try:
-                            await bot.pin_chat_message(
-                                chat_id=int(chat_id),
-                                message_id=int(sent_ids[0]),
-                                disable_notification=True,
-                            )
-                        except Exception as pe:
-                            logger.warning(
-                                "Scheduler pin failed in chat %s for schedule %s (missing pin rights?): %s",
-                                chat_id, schedule_id, pe,
-                            )
+                        target_mid = int(sent_ids[0])
+                        del_pin_notif = bool(cur_s.get("delete_pin_notif", False))
+                        pinned_via_mtproto = False
+                        notif_mid: Optional[int] = None
+
+                        if del_pin_notif:
+                            pair = (int(chat_id), target_mid)
+                            if pair not in self._pin_cleanup_targets:
+                                self._pin_cleanup_targets.append(pair)
+                            if self._mtproto_client is not None and getattr(self._mtproto_client, "is_configured", False):
+                                try:
+                                    pinned_via_mtproto, notif_mid = await self._mtproto_client.pin_message_extract_notif(
+                                        chat_id=int(chat_id),
+                                        message_id=target_mid,
+                                        aiogram_bot=bot,
+                                    )
+                                except Exception:
+                                    pinned_via_mtproto = False
+                                    notif_mid = None
+
+                        if pinned_via_mtproto:
+                            if del_pin_notif and notif_mid:
+                                try:
+                                    await bot.delete_message(chat_id=int(chat_id), message_id=int(notif_mid))
+                                    try:
+                                        self._pin_cleanup_targets.remove((int(chat_id), target_mid))
+                                    except ValueError:
+                                        pass
+                                except Exception as dne:
+                                    logger.debug("Failed deleting pin notification %s in chat %s: %s", notif_mid, chat_id, dne)
+                        else:
+                            try:
+                                await bot.pin_chat_message(
+                                    chat_id=int(chat_id),
+                                    message_id=target_mid,
+                                    disable_notification=True,
+                                )
+                            except Exception as pe:
+                                logger.warning(
+                                    "Scheduler pin failed in chat %s for schedule %s (missing pin rights?): %s",
+                                    chat_id, schedule_id, pe,
+                                )
                     st["prev_message_ids"] = sent_ids
                     st["last_execution_at"] = finished_at
                     st["status"] = "ok"
